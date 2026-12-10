@@ -329,6 +329,7 @@ impl Default for WholeStepIssuance {
 impl WholeStepIssuance {
     pub fn phase(&self) -> WholeStepIssuancePhase {
         match self.phase.load(Ordering::Acquire) {
+            0 => WholeStepIssuancePhase::Prepared,
             1 => WholeStepIssuancePhase::SubmittingUnknown,
             2 => WholeStepIssuancePhase::NotSubmitted,
             3 => WholeStepIssuancePhase::IssuedUnfenced,
