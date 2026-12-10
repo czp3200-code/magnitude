@@ -4494,7 +4494,24 @@ mod whole_step_issuance_tests {
         assert_prepared_unwind_drops_owned_resources(true);
     }
 
-    fn assert_submitting_unknown_unwind_quarantines_resources(host_gated: bool) {
+    struct P3HostGateSentinel {
+        drops: Arc<[AtomicUsize; 4]>,
+        waiter_release: Option<std::sync::mpsc::SyncSender<()>>,
+    }
+
+    impl Drop for P3HostGateSentinel {
+        fn drop(&mut self) {
+            self.drops[1].fetch_add(1, Ordering::SeqCst);
+            if let Some(waiter_release) = self.waiter_release.take() {
+                let _ = waiter_release.send(());
+            }
+        }
+    }
+
+    fn assert_submitting_unknown_unwind_quarantines_resources(
+        host_gated: bool,
+        pending_waiter: bool,
+    ) {
         let issuance = Arc::new(WholeStepIssuance::default());
         let drops = Arc::new(std::array::from_fn::<_, 4, _>(|_| AtomicUsize::new(0)));
         let quarantines = Arc::new(AtomicUsize::new(0));
@@ -4502,20 +4519,37 @@ mod whole_step_issuance_tests {
         let synchronize_attempts = Arc::new(AtomicUsize::new(0));
         let barrier = Arc::new(Barrier::new(2));
 
+        let (waiter_sender, waiter_receiver) = if host_gated && pending_waiter {
+            let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+            (Some(sender), Some(receiver))
+        } else {
+            (None, None)
+        };
+        let waiter = waiter_receiver.map(|receiver| {
+            std::thread::spawn(move || {
+                receiver.recv_timeout(std::time::Duration::from_millis(100))
+            })
+        });
+
         let worker_issuance = Arc::clone(&issuance);
         let worker_drops = Arc::clone(&drops);
         let worker_quarantines = Arc::clone(&quarantines);
         let worker_barrier = Arc::clone(&barrier);
         let worker_launch_calls = Arc::clone(&launch_calls);
         let worker_synchronize_attempts = Arc::clone(&synchronize_attempts);
-        let inject_panic = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let worker_inject_panic = Arc::clone(&inject_panic);
+        let worker_inject_panic = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let inject_panic = Arc::clone(&worker_inject_panic);
 
         let worker = std::thread::spawn(move || {
             let panic_result = catch_unwind(AssertUnwindSafe(|| {
-                let host = host_gated.then(|| {
-                    P2Sentinel::new(1, &worker_drops, &worker_quarantines)
-                });
+                let host = if host_gated {
+                    Some(P3HostGateSentinel {
+                        drops: Arc::clone(&worker_drops),
+                        waiter_release: waiter_sender,
+                    })
+                } else {
+                    None
+                };
                 let done = host_gated.then(|| {
                     P2Sentinel::new(3, &worker_drops, &worker_quarantines)
                 });
@@ -4532,7 +4566,7 @@ mod whole_step_issuance_tests {
                 assert!(worker_issuance.mark_submitting_unknown());
                 // Inject immediately after the state transition and before
                 // any graph launch call can occur.
-                if worker_inject_panic.load(Ordering::SeqCst) {
+                if inject_panic.load(Ordering::SeqCst) {
                     panic!("P3 deterministic panic after SubmittingUnknown transition");
                 }
                 worker_launch_calls.fetch_add(1, Ordering::SeqCst);
@@ -4580,16 +4614,31 @@ mod whole_step_issuance_tests {
             0,
             "quarantine must not attempt a blocking stream synchronization"
         );
+
+        if let Some(waiter) = waiter {
+            assert!(
+                matches!(
+                    waiter.join().expect("P3 host waiter thread must finish"),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                ),
+                "a pending host waiter must not be released by the quarantined guard"
+            );
+        }
     }
 
     #[test]
     fn p3_submitting_unknown_unwind_quarantines_non_host_gated_resources() {
-        assert_submitting_unknown_unwind_quarantines_resources(false);
+        assert_submitting_unknown_unwind_quarantines_resources(false, false);
     }
 
     #[test]
-    fn p3_submitting_unknown_unwind_quarantines_host_gated_resources() {
-        assert_submitting_unknown_unwind_quarantines_resources(true);
+    fn p3_submitting_unknown_unwind_quarantines_host_gated_resources_without_waiter() {
+        assert_submitting_unknown_unwind_quarantines_resources(true, false);
+    }
+
+    #[test]
+    fn p3_submitting_unknown_unwind_quarantines_host_gated_resources_with_pending_waiter() {
+        assert_submitting_unknown_unwind_quarantines_resources(true, true);
     }
 
     #[test]
