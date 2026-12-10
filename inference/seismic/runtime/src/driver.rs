@@ -2686,3 +2686,74 @@ mod phase_a2_1_p0_tests {
         );
     }
 }
+
+
+#[cfg(test)]
+mod phase_a2_1_f3_subprocess_tests {
+    use super::*;
+    use std::process::Command;
+
+    const CHILD_ENV: &str = "MAGNITUDE_F3_DOUBLE_PANIC_CHILD";
+
+    // This test is invoked by the parent test in a separate test-harness
+    // process. It intentionally must not be caught in-process: the second
+    // panic from the real WholeStepHostGuard::drop is expected to abort.
+    #[test]
+    fn f3_child_double_panic_aborts_process() {
+        if std::env::var_os(CHILD_ENV).as_deref() != Some(std::ffi::OsStr::new("1")) {
+            return;
+        }
+
+        let tracker = Arc::new(WholeStepTracker::default());
+        let host_guard = tracker
+            .acquire_host(false, false)
+            .expect("child must acquire the real whole-step host guard");
+
+        // Poison the exact tracker mutex while preserving the acquired host
+        // guard. Its subsequent Drop will encounter PoisonError::expect.
+        let poison = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _state = tracker.state.lock().expect("initial tracker lock");
+            panic!("F3 injected mutex poison");
+        }));
+        assert!(poison.is_err(), "the tracker mutex must be poisoned");
+
+        let _host_guard = host_guard;
+        panic!("F3 primary panic while WholeStepHostGuard is live");
+    }
+
+    #[test]
+    fn f3_whole_step_host_guard_second_panic_is_isolated_in_child_process() {
+        let executable = std::env::current_exe()
+            .expect("the current Rust test executable must be available");
+        let output = Command::new(executable)
+            .args([
+                "--exact",
+                "phase_a2_1_f3_subprocess_tests::f3_child_double_panic_aborts_process",
+                "--nocapture",
+            ])
+            .env(CHILD_ENV, "1")
+            .output()
+            .expect("F3 child test process must start");
+
+        assert!(
+            !output.status.success(),
+            "the child must abort/fail when WholeStepHostGuard::drop panics during unwind; stdout: {}; stderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("F3 injected mutex poison"),
+            "child stderr must prove the mutex was poisoned; stderr: {stderr}"
+        );
+        assert!(
+            stderr.contains("F3 primary panic while WholeStepHostGuard is live"),
+            "child stderr must prove the primary unwind began; stderr: {stderr}"
+        );
+        assert!(
+            stderr.contains("whole-step hazard lock poisoned"),
+            "child stderr must prove the real guard Drop hit the poisoned lock; stderr: {stderr}"
+        );
+    }
+}
