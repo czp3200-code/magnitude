@@ -12763,3 +12763,65 @@ mod conditional_publish_tests {
         ));
     }
 }
+
+
+#[cfg(test)]
+mod phase_a2_1_p1_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct RetainedDrop(Arc<AtomicUsize>);
+
+    impl Drop for RetainedDrop {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn p1_prepared_caller_guard_unwind_releases_retained_owner() {
+        let tracker = Arc::new(crate::driver::WholeStepTracker::default());
+        let permit = tracker
+            .acquire_for_launch(true)
+            .expect("initial whole-step permit");
+        let issuance = seismic_cuda::direct::WholeStepIssuance::default();
+        assert_eq!(
+            issuance.phase(),
+            seismic_cuda::direct::WholeStepIssuancePhase::Prepared
+        );
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let retained = Arc::new(RetainedDrop(Arc::clone(&drops)));
+        let weak_retained = Arc::downgrade(&retained);
+        let guard = WholeStepCallerGuard::new(&issuance, permit, Arc::clone(&retained));
+
+        let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _guard = guard;
+            panic!("P1: unwind while issuance remains Prepared");
+        }));
+        assert!(unwind.is_err(), "the injection must unwind");
+
+        assert_eq!(
+            issuance.phase(),
+            seismic_cuda::direct::WholeStepIssuancePhase::Prepared,
+            "a pre-submission unwind must not advance issuance"
+        );
+        drop(retained);
+        assert_eq!(
+            drops.load(Ordering::SeqCst),
+            1,
+            "the caller guard must release its retained owner exactly once"
+        );
+        assert!(
+            weak_retained.upgrade().is_none(),
+            "the retained owner must not leak after Prepared unwind"
+        );
+
+        // A fresh permit proves the unwound guard released its encoding debit
+        // and did not leave the tracker terminally quarantined.
+        let permit = tracker
+            .acquire_for_launch(true)
+            .expect("tracker remains launchable after Prepared unwind");
+        drop(permit);
+    }
+}
