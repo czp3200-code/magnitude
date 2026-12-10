@@ -469,71 +469,77 @@ static GLOBAL_WHOLE_STEP_QUARANTINE_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 impl WholeStepLaunchPermit {
     pub(crate) fn finish_ok(
-        mut self,
+        &mut self,
         completion: Arc<dyn DeviceCompletion>,
         has_writes: bool,
-    ) {
-        let mut state = self
-            .tracker
-            .state
-            .lock()
-            .expect("whole-step hazard lock poisoned");
+    ) -> bool {
+        let mut state = self.tracker.state.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !self.armed || state.encoding == 0 {
+            if state.quarantined.is_none() {
+                state.quarantined = Some(ExecutionError::SubmissionFailed(
+                    "whole-step permit accounting invariant failed during handoff".into(),
+                ));
+                GLOBAL_WHOLE_STEP_QUARANTINE_EPOCH.fetch_add(1, Ordering::Release);
+            }
+            self.armed = false;
+            self.tracker.changed.notify_all();
+            return false;
+        }
         if has_writes {
             state.fences.last_write = Some(completion.clone());
         }
         state.fences.last_use = Some(completion);
-        state.encoding = state
-            .encoding
-            .checked_sub(1)
-            .expect("whole-step encoding count underflowed");
+        state.encoding -= 1;
         if state.encoding == 0 {
             self.tracker.changed.notify_all();
         }
         self.armed = false;
+        true
     }
 
     /// Permanently quarantine this whole-step tracker on `IssuedUnfenced` so
     /// conflicting host access and cross-queue `Fill` ordering on affected
     /// allocations fail fast with `error` instead of hanging or racing
     /// unquiesced GPU work, while releasing `encoding` and waking waiters.
-    pub(crate) fn quarantine_unfenced(mut self, error: ExecutionError) {
-        let mut state = self
-            .tracker
-            .state
-            .lock()
-            .expect("whole-step hazard lock poisoned");
+    pub(crate) fn quarantine_unfenced(&mut self, error: ExecutionError) {
+        let mut state = self.tracker.state.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if state.quarantined.is_none() {
             state.quarantined = Some(error);
             GLOBAL_WHOLE_STEP_QUARANTINE_EPOCH.fetch_add(1, Ordering::Release);
         }
-        state.encoding = state
-            .encoding
-            .checked_sub(1)
-            .expect("whole-step encoding count underflowed");
+        if self.armed {
+            state.encoding = state.encoding.saturating_sub(1);
+            self.armed = false;
+        }
         self.tracker.changed.notify_all();
         drop(state);
         // Retain the tracker permanently so Weak<WholeStepTracker> entries on
         // affected allocations always observe the terminal fault state.
         std::mem::forget(Arc::clone(&self.tracker));
-        self.armed = false;
     }
 }
 
 impl Drop for WholeStepLaunchPermit {
     fn drop(&mut self) {
         if self.armed {
-            let mut state = self
-                .tracker
-                .state
-                .lock()
-                .expect("whole-step hazard lock poisoned");
-            state.encoding = state
-                .encoding
-                .checked_sub(1)
-                .expect("whole-step encoding count underflowed");
+            let mut state = self.tracker.state.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.encoding == 0 {
+                if state.quarantined.is_none() {
+                    state.quarantined = Some(ExecutionError::SubmissionFailed(
+                        "whole-step permit Drop observed an encoding underflow".into(),
+                    ));
+                    GLOBAL_WHOLE_STEP_QUARANTINE_EPOCH.fetch_add(1, Ordering::Release);
+                }
+            } else {
+                state.encoding -= 1;
+            }
             if state.encoding == 0 {
                 self.tracker.changed.notify_all();
             }
+            self.armed = false;
         }
     }
 }
