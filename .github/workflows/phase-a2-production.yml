@@ -18,6 +18,8 @@ jobs:
     steps:
       - name: Checkout production fork
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - name: Install stable Rust
         uses: dtolnay/rust-toolchain@stable
         with:
