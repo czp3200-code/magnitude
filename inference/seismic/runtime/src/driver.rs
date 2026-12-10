@@ -2657,3 +2657,32 @@ mod physical_slot_tests {
         drop(permit_c);
     }
 }
+
+
+#[cfg(test)]
+mod phase_a2_1_p0_tests {
+    use super::*;
+
+    #[test]
+    fn p0_unwind_after_permit_before_caller_guard_balances_once() {
+        let tracker = Arc::new(WholeStepTracker::default());
+        let permit = tracker
+            .acquire_for_launch(true)
+            .expect("initial whole-step permit");
+
+        assert_eq!(tracker.state.lock().unwrap().encoding, 1);
+
+        let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _permit = permit;
+            panic!("P0: unwind after permit acquisition and before caller guard creation");
+        }));
+        assert!(unwind.is_err(), "the injection must unwind");
+
+        let state = tracker.state.lock().unwrap();
+        assert_eq!(state.encoding, 0, "permit Drop must balance encoding exactly once");
+        assert!(
+            state.quarantined.is_none(),
+            "a permit that was never submitted must not quarantine the tracker"
+        );
+    }
+}
