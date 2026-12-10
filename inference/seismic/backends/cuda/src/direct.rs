@@ -329,6 +329,7 @@ impl Default for WholeStepIssuance {
 impl WholeStepIssuance {
     pub fn phase(&self) -> WholeStepIssuancePhase {
         match self.phase.load(Ordering::Acquire) {
+            0 => WholeStepIssuancePhase::Prepared,
             1 => WholeStepIssuancePhase::SubmittingUnknown,
             2 => WholeStepIssuancePhase::NotSubmitted,
             3 => WholeStepIssuancePhase::IssuedUnfenced,
@@ -4384,6 +4385,16 @@ mod whole_step_issuance_tests {
         assert!(entering_driver.mark_submitting_unknown());
         assert!(entering_driver.mark_not_submitted());
         assert_eq!(entering_driver.phase(), WholeStepIssuancePhase::NotSubmitted);
+    }
+
+    #[test]
+    fn raw_prepared_phase_zero_decodes_and_can_be_marked_not_submitted() {
+        let state = WholeStepIssuance::default();
+        assert_eq!(state.phase.load(Ordering::Acquire), 0);
+        assert_eq!(state.phase(), WholeStepIssuancePhase::Prepared);
+        assert!(state.mark_not_submitted());
+        assert_eq!(state.phase(), WholeStepIssuancePhase::NotSubmitted);
+        assert!(!state.mark_not_submitted());
     }
 
     #[test]
