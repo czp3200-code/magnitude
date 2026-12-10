@@ -8673,6 +8673,69 @@ pub struct CompiledWholeStep {
     fail_next_event_record: std::sync::atomic::AtomicBool,
 }
 
+
+/// Caller-side owner retained until a backend submission has been accepted
+/// and the tracker has installed its completion fence.
+struct WholeStepCallerGuard<'a, T> {
+    issuance: &'a seismic_cuda::direct::WholeStepIssuance,
+    permit: Option<crate::driver::WholeStepLaunchPermit>,
+    retained: Option<Arc<T>>,
+    armed: bool,
+}
+
+impl<'a, T> WholeStepCallerGuard<'a, T> {
+    fn new(
+        issuance: &'a seismic_cuda::direct::WholeStepIssuance,
+        permit: crate::driver::WholeStepLaunchPermit,
+        retained: Arc<T>,
+    ) -> Self {
+        Self { issuance, permit: Some(permit), retained: Some(retained), armed: true }
+    }
+
+    fn quarantine(&mut self, error: ExecutionError) {
+        if let Some(permit) = self.permit.as_mut() {
+            permit.quarantine_unfenced(error);
+        }
+        if let Some(retained) = self.retained.take() {
+            std::mem::forget(retained);
+        }
+        self.armed = false;
+    }
+
+    fn finish_ok(
+        &mut self,
+        completion: Arc<dyn crate::completion::DeviceCompletion>,
+        has_writes: bool,
+    ) -> bool {
+        let Some(permit) = self.permit.as_mut() else { return false; };
+        if !permit.finish_ok(completion, has_writes) {
+            return false;
+        }
+        if !self.issuance.mark_handed_off() {
+            return false;
+        }
+        self.armed = false;
+        self.retained.take();
+        self.permit.take();
+        true
+    }
+}
+
+impl<T> Drop for WholeStepCallerGuard<'_, T> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        match self.issuance.phase() {
+            seismic_cuda::direct::WholeStepIssuancePhase::Prepared
+            | seismic_cuda::direct::WholeStepIssuancePhase::NotSubmitted => {}
+            _ => self.quarantine(ExecutionError::SubmissionFailed(
+                "caller unwound before whole-step retained ownership handoff".into(),
+            )),
+        }
+    }
+}
+
 impl CompiledWholeStep {
     /// Inject a post-launch event-record failure on the next [`Self::launch`]
     /// call to verify non-blocking `Unfenced` / `Uncertain` quarantine without
@@ -8729,6 +8792,12 @@ impl CompiledWholeStep {
             .iter()
             .map(|fence| super::cuda::cuda_submission(fence.as_ref()))
             .collect();
+        let issuance = seismic_cuda::direct::WholeStepIssuance::default();
+        let mut caller_guard = WholeStepCallerGuard::new(
+            &issuance,
+            permit,
+            Arc::clone(&self.retained),
+        );
         let inject_fail = self
             .fail_next_event_record
             .swap(false, std::sync::atomic::Ordering::SeqCst);
@@ -8737,6 +8806,7 @@ impl CompiledWholeStep {
             seismic_cuda::NativeStream::Compute,
             &self.graph,
             &after_subs,
+            &issuance,
             inject_fail,
         ) {
             Ok(committed) => {
@@ -8746,21 +8816,18 @@ impl CompiledWholeStep {
                     Arc::clone(&self.retained),
                 );
                 let completion = submission.completion();
-                permit.finish_ok(completion, self.has_writes);
+                if !caller_guard.finish_ok(completion, self.has_writes) {
+                    return Err(CallError::Execution(ExecutionError::SubmissionFailed(
+                        "whole-step caller ownership handoff failed".into(),
+                    )));
+                }
                 Ok(NativeGraphCompletion { submission })
             }
             Err(seismic_cuda::direct::WholeStepLaunchError::NotSubmitted(e)) => {
-                drop(permit);
                 Err(CallError::Execution(e))
             }
             Err(seismic_cuda::direct::WholeStepLaunchError::IssuedUnfenced(fence)) => {
-                // The GPU graph was already launched and may be parked at
-                // `start_gate`: permanently retain the graph, module owners,
-                // private `WholeStepGraphReservation`, all bound allocations,
-                // AND the whole-step encoding permit across Drop so neither host
-                // reuse nor storage reclamation can race unquiesced GPU work.
-                std::mem::forget(Arc::clone(&self.retained));
-                permit.quarantine_unfenced(fence.clone());
+                caller_guard.quarantine(fence.clone());
                 Err(CallError::Unfenced {
                     issue: Box::new(CallError::Execution(fence.clone())),
                     fence,
