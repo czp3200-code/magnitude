@@ -4350,3 +4350,43 @@ extern "C" __global__ void touch(unsigned int* out, Words words, unsigned int* s
         drop(graphs);
     }
 }
+
+
+#[cfg(test)]
+mod whole_step_issuance_tests {
+    use super::*;
+
+    #[test]
+    fn issuance_requires_ordered_backend_and_caller_handoff() {
+        let state = WholeStepIssuance::default();
+        assert_eq!(state.phase(), WholeStepIssuancePhase::Prepared);
+        assert!(state.mark_submitting_unknown());
+        assert_eq!(state.phase(), WholeStepIssuancePhase::SubmittingUnknown);
+        assert!(state.mark_issued_unfenced());
+        assert_eq!(state.phase(), WholeStepIssuancePhase::IssuedUnfenced);
+        assert!(state.mark_fenced_in_flight());
+        assert_eq!(state.phase(), WholeStepIssuancePhase::FencedInFlight);
+        assert!(state.mark_handed_off());
+        assert_eq!(state.phase(), WholeStepIssuancePhase::HandedOff);
+        assert!(!state.mark_not_submitted());
+    }
+
+    #[test]
+    fn proven_pre_issue_failure_is_a_terminal_not_submitted_state() {
+        let prepared = WholeStepIssuance::default();
+        assert!(prepared.mark_not_submitted());
+        assert_eq!(prepared.phase(), WholeStepIssuancePhase::NotSubmitted);
+
+        let entering_driver = WholeStepIssuance::default();
+        assert!(entering_driver.mark_submitting_unknown());
+        assert!(entering_driver.mark_not_submitted());
+        assert_eq!(entering_driver.phase(), WholeStepIssuancePhase::NotSubmitted);
+    }
+
+    #[test]
+    fn unknown_phase_values_fail_closed() {
+        let state = WholeStepIssuance::default();
+        state.phase.store(u8::MAX, Ordering::Relaxed);
+        assert_eq!(state.phase(), WholeStepIssuancePhase::SubmittingUnknown);
+    }
+}
