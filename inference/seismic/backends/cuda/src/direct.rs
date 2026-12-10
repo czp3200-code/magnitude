@@ -334,7 +334,7 @@ impl WholeStepIssuance {
             3 => WholeStepIssuancePhase::IssuedUnfenced,
             4 => WholeStepIssuancePhase::FencedInFlight,
             5 => WholeStepIssuancePhase::HandedOff,
-            _ => WholeStepIssuancePhase::Prepared,
+            _ => WholeStepIssuancePhase::SubmittingUnknown,
         }
     }
 
