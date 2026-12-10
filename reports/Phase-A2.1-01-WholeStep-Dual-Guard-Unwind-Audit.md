@@ -107,3 +107,44 @@ For P3–P8, test both host-gated and non-host-gated graphs. For all applicable 
 - No fix has been applied.
 - No test has been run or claimed passing for A2.1-01.
 - A2.1-02 through A2.1-05 remain pending.
+
+
+## Live GitHub verification — 2026-12-10
+
+### Branch and commit identity
+
+- Repository visibility: public.
+- Audit branch HEAD observed: `554966a605cf89e64a20e47fb4f80038a6f09a99`.
+- Audit commit parent observed: `4204b9fd60f29e57ce923616be6265fe9e7fa899`.
+- Production branch HEAD observed during this audit: `99a77ff7ed72f7fd99a59975e71928618e07f25b`, not the declared frozen commit `4204b9f...`.
+- No branch ref was changed by this audit session. Treat `4204b9f...` as the immutable source-under-test identity for A2.1-01; treat `99a77ff...` as a later production-branch revision.
+
+### CI evidence observed
+
+| Run | Commit | Workflow result | Job detail | Interpretation |
+|---|---|---|---|---|
+| [Run #11](https://github.com/czp3200-code/magnitude/actions/runs/48465470766) | `4204b9fd60f29e57ce923616be6265fe9e7fa899` | failure | `cargo check` passed; production crate tests failed | Frozen 4204 CI is not green. Failure logs were not available through the retrieved job-step summary, so the failing test is not inferred here. |
+| [Run #12](https://github.com/czp3200-code/magnitude/actions/runs/48475534100) | `99a77ff7ed72f7fd99a59975e71928618e07f25b` | success | `cargo check` passed; production crate tests passed | Evidence applies to 99a77 only, which includes the Prepared decode correction. It does not validate 4204 or the A2.1 panic matrix. |
+| Audit branch push | `554966a605cf89e64a20e47fb4f80038a6f09a99` | no matching push run returned | Existing `phase-a2-production.yml` push filter only includes `production/phase-a2-dual-guard` | The current workflow does not execute on pushes to the audit branch. |
+
+The workflow's test command is:
+`cargo test --manifest-path inference/Cargo.toml -p seismic-cuda -p seismic-runtime --locked --no-fail-fast`.
+
+### Test status — do not overstate
+
+- P0–P12 deterministic panic/unwind injection: **not yet implemented or run**.
+- F1 handoff-window reproduction: **not yet run**.
+- F2 Prepared decode: source-level defect confirmed on 4204; corrected source-level mapping confirmed on 99a77; no A2.1 regression test yet.
+- F3 poisoned-lock / double-panic injection: **not yet implemented or run**.
+- Full A2.1 CI evidence: **not yet available**.
+
+### Next implementation gate
+
+Before claiming A2.1-01 complete:
+1. Add test-only injection seams that preserve the real guard Drop paths.
+2. Implement P0–P12 with barrier/channel ordering and bounded timeouts; cover host-gated and non-host-gated variants where specified.
+3. Add a CPU-only regression for the Prepared phase mapping against the exact tested source revision.
+4. Add a subprocess-based poison/double-panic test where process-abort behavior must be observed safely.
+5. Ensure CI can test the exact audit branch/source revision. The currently inspected workflow only pushes on the production branch; do not move or overwrite the production ref to work around this.
+6. Record exact commit, run URL, job result, and test names after execution.
+
