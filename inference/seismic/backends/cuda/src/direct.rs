@@ -3,7 +3,7 @@
 //! device's stream. It does not construct compiler kernels or plans.
 
 use crate::buffer::Buffer;
-use crate::driver::{self, DriverError, Event, Handle, JitError, Module};
+use crate::driver::{self, DriverError, Event, Handle, HostGatedFlightGuard, JitError, Module};
 use crate::executor::Device;
 use crate::nvrtc::NvrtcError;
 use crate::peer::{BatchOpKind, PeerFunction};
@@ -12,7 +12,7 @@ use seismic_compiler::errors::ExecutionError;
 use seismic_compiler::graph_cost::GraphCensus;
 use seismic_native_target::{NativeCompilationError, ProgramStatistic, StatisticValue};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 // cuFuncGetAttribute / cuFuncSetAttribute keys.
@@ -300,6 +300,123 @@ fn quarantine_execs(execs: Vec<Arc<GraphExecOwner>>) {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     q.extend(execs);
+}
+
+
+/// Monotonic handoff state shared by the CUDA backend and runtime caller.
+/// A panic at or after SubmittingUnknown is treated as possibly issued work.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WholeStepIssuancePhase {
+    Prepared = 0,
+    SubmittingUnknown = 1,
+    NotSubmitted = 2,
+    IssuedUnfenced = 3,
+    FencedInFlight = 4,
+    HandedOff = 5,
+}
+
+pub struct WholeStepIssuance {
+    phase: AtomicU8,
+}
+
+impl Default for WholeStepIssuance {
+    fn default() -> Self {
+        Self { phase: AtomicU8::new(WholeStepIssuancePhase::Prepared as u8) }
+    }
+}
+
+impl WholeStepIssuance {
+    pub fn phase(&self) -> WholeStepIssuancePhase {
+        match self.phase.load(Ordering::Acquire) {
+            1 => WholeStepIssuancePhase::SubmittingUnknown,
+            2 => WholeStepIssuancePhase::NotSubmitted,
+            3 => WholeStepIssuancePhase::IssuedUnfenced,
+            4 => WholeStepIssuancePhase::FencedInFlight,
+            5 => WholeStepIssuancePhase::HandedOff,
+            _ => WholeStepIssuancePhase::Prepared,
+        }
+    }
+
+    fn advance(&self, from: WholeStepIssuancePhase, to: WholeStepIssuancePhase) -> bool {
+        self.phase.compare_exchange(from as u8, to as u8, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    }
+
+    pub fn mark_submitting_unknown(&self) -> bool {
+        self.advance(WholeStepIssuancePhase::Prepared, WholeStepIssuancePhase::SubmittingUnknown)
+    }
+
+    pub fn mark_not_submitted(&self) -> bool {
+        let current = self.phase();
+        matches!(current, WholeStepIssuancePhase::Prepared | WholeStepIssuancePhase::SubmittingUnknown)
+            && self.phase.compare_exchange(current as u8, WholeStepIssuancePhase::NotSubmitted as u8, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    }
+
+    fn mark_issued_unfenced(&self) -> bool {
+        self.advance(WholeStepIssuancePhase::SubmittingUnknown, WholeStepIssuancePhase::IssuedUnfenced)
+    }
+
+    fn mark_fenced_in_flight(&self) -> bool {
+        self.advance(WholeStepIssuancePhase::IssuedUnfenced, WholeStepIssuancePhase::FencedInFlight)
+    }
+
+    pub fn mark_handed_off(&self) -> bool {
+        self.advance(WholeStepIssuancePhase::FencedInFlight, WholeStepIssuancePhase::HandedOff)
+    }
+}
+
+struct BackendIssuedGuard<'a> {
+    issuance: &'a WholeStepIssuance,
+    exec: Option<Arc<GraphExecOwner>>,
+    host_gated: Option<HostGatedFlightGuard>,
+    end: Option<Event>,
+    done_event: Option<Event>,
+    armed: bool,
+}
+
+impl<'a> BackendIssuedGuard<'a> {
+    fn new(
+        issuance: &'a WholeStepIssuance,
+        exec: Arc<GraphExecOwner>,
+        host_gated: Option<HostGatedFlightGuard>,
+        end: Event,
+        done_event: Option<Event>,
+    ) -> Self {
+        Self { issuance, exec: Some(exec), host_gated, end: Some(end), done_event, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+        self.exec.take();
+    }
+}
+
+impl Drop for BackendIssuedGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        match self.issuance.phase() {
+            WholeStepIssuancePhase::Prepared
+            | WholeStepIssuancePhase::NotSubmitted
+            | WholeStepIssuancePhase::HandedOff => return,
+            WholeStepIssuancePhase::SubmittingUnknown
+            | WholeStepIssuancePhase::IssuedUnfenced
+            | WholeStepIssuancePhase::FencedInFlight => {}
+        }
+        if let Some(exec) = self.exec.take() {
+            quarantine_execs(vec![exec]);
+        }
+        if let Some(guard) = self.host_gated.take() {
+            std::mem::forget(guard);
+        }
+        if let Some(event) = self.end.take() {
+            std::mem::forget(event);
+        }
+        if let Some(event) = self.done_event.take() {
+            std::mem::forget(event);
+        }
+    }
 }
 
 /// A non-empty launch checked against its function and in driver form.
@@ -2667,6 +2784,7 @@ impl DirectBatch {
         stream_kind: crate::NativeStream,
         graph: &DirectGraph,
         after: &[&DirectSubmission],
+        issuance: &WholeStepIssuance,
         inject_post_launch_event_fail: bool,
     ) -> Result<DirectSubmission, WholeStepLaunchError> {
         let stream = device.native_stream(stream_kind).clone();
@@ -2702,44 +2820,68 @@ impl DirectBatch {
         } else {
             None
         };
-        graph
-            .exec
-            .raw()
-            .launch(&stream)
-            .map_err(|e| WholeStepLaunchError::NotSubmitted(submission(e)))?;
+        let mut issued = BackendIssuedGuard::new(
+            issuance,
+            Arc::clone(&graph.exec),
+            host_gated,
+            end,
+            done_event,
+        );
+        if !issuance.mark_submitting_unknown() {
+            return Err(WholeStepLaunchError::NotSubmitted(ExecutionError::SubmissionFailed(
+                "invalid whole-step issuance phase before GraphLaunch".into(),
+            )));
+        }
+        if let Err(error) = graph.exec.raw().launch(&stream) {
+            issuance.mark_not_submitted();
+            return Err(WholeStepLaunchError::NotSubmitted(submission(error)));
+        }
         // --- GPU graph is now in flight (may be parked at start_gate). ---
-        // NEVER synchronize the stream from this point on.
-        let replayed = vec![Arc::clone(&graph.exec)];
+        // Publish this before any event record, flush, allocation, or callback.
+        if !issuance.mark_issued_unfenced() {
+            return Err(WholeStepLaunchError::IssuedUnfenced(ExecutionError::SubmissionFailed(
+                "whole-step issuance phase transition failed after GraphLaunch".into(),
+            )));
+        }
         let post_launch: Result<(), ExecutionError> = (|| {
             if inject_post_launch_event_fail {
                 return Err(ExecutionError::SubmissionFailed(
                     "injected post-launch event record failure on whole-step graph".into(),
                 ));
             }
-            if let Some(done) = &done_event {
+            if let Some(done) = &issued.done_event {
                 done.record(&stream).map_err(submission)?;
             }
-            end.record(&stream).map_err(submission)?;
+            issued.end.as_ref().expect("issued end event").record(&stream).map_err(submission)?;
             stream.flush_submission().map_err(submission)?;
             Ok(())
         })();
-        if let Err(e) = post_launch {
-            quarantine_execs(replayed);
-            std::mem::forget(host_gated);
-            return Err(WholeStepLaunchError::IssuedUnfenced(e));
+        if let Err(error) = post_launch {
+            return Err(WholeStepLaunchError::IssuedUnfenced(error));
         }
-        if let (Some(guard), Some(done)) = (host_gated, done_event) {
+        if issued.host_gated.is_some() {
+            let guard = issued.host_gated.take().expect("host-gated guard");
+            let done = issued.done_event.take().expect("host-gated done event");
             guard.release_when(move || matches!(done.query(), Ok(true)));
         }
-        Ok(DirectSubmission {
+        let replayed = vec![Arc::clone(issued.exec.as_ref().expect("issued graph owner"))];
+        let end = issued.end.take();
+        let submission = DirectSubmission {
             pool,
             start: None,
-            end: Some(end),
+            end,
             end_timed: false,
             marks: None,
             complete: std::sync::atomic::AtomicBool::new(false),
             replayed,
-        })
+        };
+        if !issuance.mark_fenced_in_flight() {
+            return Err(WholeStepLaunchError::IssuedUnfenced(ExecutionError::SubmissionFailed(
+                "whole-step fenced handoff phase transition failed".into(),
+            )));
+        }
+        issued.disarm();
+        Ok(submission)
     }
 
     /// The submission an end event recorded behind every issued launch
