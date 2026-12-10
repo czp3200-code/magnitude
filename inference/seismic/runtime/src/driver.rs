@@ -2728,7 +2728,7 @@ mod phase_a2_1_f3_subprocess_tests {
         let output = Command::new(executable)
             .args([
                 "--exact",
-                "phase_a2_1_f3_subprocess_tests::f3_child_double_panic_aborts_process",
+                "driver::phase_a2_1_f3_subprocess_tests::f3_child_double_panic_aborts_process",
                 "--nocapture",
             ])
             .env(CHILD_ENV, "1")
