@@ -147,4 +147,3 @@ Before claiming A2.1-01 complete:
 4. Add a subprocess-based poison/double-panic test where process-abort behavior must be observed safely.
 5. Ensure CI can test the exact audit branch/source revision. The currently inspected workflow only pushes on the production branch; do not move or overwrite the production ref to work around this.
 6. Record exact commit, run URL, job result, and test names after execution.
-
