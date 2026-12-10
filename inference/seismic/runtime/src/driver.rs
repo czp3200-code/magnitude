@@ -2760,8 +2760,12 @@ mod phase_a2_1_f3_subprocess_tests {
             );
         }
         assert!(
-            stderr.contains("thread panicked while processing panic. aborting."),
-            "child stderr must prove Rust's double-panic abort path; stderr: {stderr}"
+            stderr.contains("stack backtrace:"),
+            "child stderr must include the second-panic backtrace; stderr: {stderr}"
+        );
+        assert!(
+            stderr.contains("<seismic_runtime::driver::WholeStepHostGuard as core::ops::drop::Drop>::drop"),
+            "child stderr must identify the real WholeStepHostGuard::drop frame; stderr: {stderr}"
         );
         assert!(
             stderr.contains("F3 injected mutex poison"),
