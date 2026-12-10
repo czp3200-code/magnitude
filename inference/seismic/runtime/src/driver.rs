@@ -2488,7 +2488,7 @@ mod physical_slot_tests {
 
         // Start a launch on the affected tracker, spawn a host reader that
         // blocks while encoding != 0, then quarantine unfenced.
-        let permit = affected_tracker
+        let mut permit = affected_tracker
             .acquire_for_launch(true)
             .expect("initial launch permit succeeds");
         let affected_rw_for_thread = Arc::clone(&affected_rw);
@@ -2590,7 +2590,7 @@ mod physical_slot_tests {
         // (a) Two concurrent permits on the same graph A: permit 1 enters
         //     submission order and quarantines; permit 2 rechecks under
         //     submission order and MUST be rejected before issuing.
-        let permit_a1 = tracker_a.acquire_for_launch(true).unwrap();
+        let mut permit_a1 = tracker_a.acquire_for_launch(true).unwrap();
         let permit_a2 = tracker_a.acquire_for_launch(true).unwrap();
         permit_a1.quarantine_unfenced(ExecutionError::DeviceLost(
             "simulated post-launch event failure on graph A".into(),
