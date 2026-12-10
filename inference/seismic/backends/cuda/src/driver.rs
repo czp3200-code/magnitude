@@ -130,7 +130,7 @@ impl HostGatedFlightGuard {
             let mut state = gate
                 .state
                 .lock()
-                .expect("a device's driver memory gate lock is never poisoned");
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             remove_unreleased_owner(&mut state.unreleased_owners, self.owner);
             state.deferred_flights.push_back(Box::new(done));
             let retired = gate.prune_deferred_locked(&mut state);
@@ -155,7 +155,7 @@ impl Drop for HostGatedFlightGuard {
         let mut state = gate
             .state
             .lock()
-            .expect("a device's driver memory gate lock is never poisoned");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         remove_unreleased_owner(&mut state.unreleased_owners, self.owner);
         state.active_host_gated = state.active_host_gated.saturating_sub(1);
         gate.active_host_gated
