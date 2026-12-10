@@ -444,6 +444,14 @@ pub struct DriverError {
     pub description: String,
 }
 
+
+/// Whether a GraphLaunch failure is known to precede the driver call or has
+/// an ambiguous issue outcome. A driver-call error is not proof of no issue.
+pub(crate) enum GraphLaunchError {
+    NotSubmitted(DriverError),
+    OutcomeUnknown(DriverError),
+}
+
 impl DriverError {
     /// CUDA result codes that mean the device or its context is gone
     /// (`CUDA_ERROR_DEINITIALIZED`, `_ILLEGAL_ADDRESS`, `_LAUNCH_TIMEOUT`,
@@ -3134,6 +3142,25 @@ impl GraphExec {
                 .driver
                 .check(set(self.raw, node, c_uint::from(enabled)), "kernel graph node enable")
         }
+    }
+
+    /// Launch a graph while preserving the distinction between failures
+    /// proven to precede the driver call and errors returned by the call
+    /// itself. A returned CUDA error can surface an earlier asynchronous
+    /// failure, so it does not prove that this graph was not issued.
+    pub(crate) fn launch_with_outcome(&self, stream: &Stream) -> Result<(), GraphLaunchError> {
+        let _current = self.context.enter().map_err(GraphLaunchError::NotSubmitted)?;
+        let Some(status) = (unsafe {
+            self.context.enqueue().graph_launch(self.raw, stream.raw())
+        }) else {
+            return Err(GraphLaunchError::NotSubmitted(
+                graph_symbol::<()>(None).expect_err("missing graph launch symbol"),
+            ));
+        };
+        self.context
+            .driver
+            .check(status, "kernel graph launch")
+            .map_err(GraphLaunchError::OutcomeUnknown)
     }
 
     pub fn launch(&self, stream: &Stream) -> Result<(), DriverError> {
