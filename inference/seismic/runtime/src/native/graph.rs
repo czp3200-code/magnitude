@@ -8715,8 +8715,8 @@ impl<'a, T> WholeStepCallerGuard<'a, T> {
             return false;
         }
         self.armed = false;
-        self.retained.take();
-        self.permit.take();
+        drop(self.retained.take());
+        drop(self.permit.take());
         true
     }
 }
