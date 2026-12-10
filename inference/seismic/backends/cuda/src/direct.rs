@@ -4478,7 +4478,7 @@ mod whole_step_issuance_tests {
         assert_eq!(drops[0].load(Ordering::SeqCst), 1, "exec sentinel must drop once");
         assert_eq!(drops[1].load(Ordering::SeqCst), (if host_gated { 1 } else { 0 }), "host-gated sentinel disposition");
         assert_eq!(drops[2].load(Ordering::SeqCst), 1, "end-event sentinel must drop once");
-        assert_eq!(drops[3].load(Ordering::SeqCst), usize::from(host_gated), "done-event sentinel disposition");
+        assert_eq!(drops[3].load(Ordering::SeqCst), (if host_gated { 1 } else { 0 }), "done-event sentinel disposition");
         assert_eq!(quarantines.load(Ordering::SeqCst), 0, "Prepared must not quarantine");
         assert_eq!(launch_calls.load(Ordering::SeqCst), 0, "panic boundary must precede graph launch");
         assert_eq!(synchronize_attempts.load(Ordering::SeqCst), 0, "Prepared cleanup must not synchronize");
