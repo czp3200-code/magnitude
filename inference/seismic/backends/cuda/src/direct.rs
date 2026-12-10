@@ -4,7 +4,7 @@
 
 use crate::buffer::Buffer;
 use crate::driver::{self, DriverError, Event, Handle, HostGatedFlightGuard, JitError, Module};
-use crate::executor::Device;
+use crate::executor::{Device, PooledEvent};
 use crate::nvrtc::NvrtcError;
 use crate::peer::{BatchOpKind, PeerFunction};
 use seismic_compiler::direct_launch::{DirectLaunchRequest, LaunchGrid, ValidatedLaunch};
@@ -370,7 +370,7 @@ struct BackendIssuedGuard<'a> {
     exec: Option<Arc<GraphExecOwner>>,
     host_gated: Option<HostGatedFlightGuard>,
     end: Option<Event>,
-    done_event: Option<Event>,
+    done_event: Option<PooledEvent>,
     armed: bool,
 }
 
@@ -380,7 +380,7 @@ impl<'a> BackendIssuedGuard<'a> {
         exec: Arc<GraphExecOwner>,
         host_gated: Option<HostGatedFlightGuard>,
         end: Event,
-        done_event: Option<Event>,
+        done_event: Option<PooledEvent>,
     ) -> Self {
         Self { issuance, exec: Some(exec), host_gated, end: Some(end), done_event, armed: true }
     }
@@ -2873,6 +2873,14 @@ impl DirectBatch {
             let done = issued.done_event.take().expect("host-gated done event");
             guard.release_when(move || matches!(done.query(), Ok(true)));
         }
+        // Publish the fence before transferring the event out of the guard.
+        // If this transition fails, BackendIssuedGuard still owns the event and
+        // quarantines it without entering DirectSubmission::drop synchronization.
+        if !issuance.mark_fenced_in_flight() {
+            return Err(WholeStepLaunchError::IssuedUnfenced(ExecutionError::SubmissionFailed(
+                "whole-step fenced handoff phase transition failed".into(),
+            )));
+        }
         let replayed = vec![Arc::clone(issued.exec.as_ref().expect("issued graph owner"))];
         let end = issued.end.take();
         let submission = DirectSubmission {
@@ -2884,11 +2892,6 @@ impl DirectBatch {
             complete: std::sync::atomic::AtomicBool::new(false),
             replayed,
         };
-        if !issuance.mark_fenced_in_flight() {
-            return Err(WholeStepLaunchError::IssuedUnfenced(ExecutionError::SubmissionFailed(
-                "whole-step fenced handoff phase transition failed".into(),
-            )));
-        }
         issued.disarm();
         Ok(submission)
     }
