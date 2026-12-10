@@ -4525,12 +4525,6 @@ mod whole_step_issuance_tests {
         } else {
             (None, None)
         };
-        let waiter = waiter_receiver.map(|receiver| {
-            std::thread::spawn(move || {
-                receiver.recv_timeout(std::time::Duration::from_millis(100))
-            })
-        });
-
         let worker_issuance = Arc::clone(&issuance);
         let worker_drops = Arc::clone(&drops);
         let worker_quarantines = Arc::clone(&quarantines);
@@ -4615,10 +4609,10 @@ mod whole_step_issuance_tests {
             "quarantine must not attempt a blocking stream synchronization"
         );
 
-        if let Some(waiter) = waiter {
+        if let Some(waiter_receiver) = waiter_receiver {
             assert!(
                 matches!(
-                    waiter.join().expect("P3 host waiter thread must finish"),
+                    waiter_receiver.recv_timeout(std::time::Duration::from_millis(100)),
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout)
                 ),
                 "a pending host waiter must not be released by the quarantined guard"
