@@ -366,22 +366,39 @@ impl WholeStepIssuance {
     }
 }
 
-struct BackendIssuedGuard<'a> {
+/// A resource whose ownership must be moved into the backend quarantine when
+/// submission may have reached the device without a completion fence.
+trait QuarantineExec {
+    fn quarantine(self);
+}
+
+impl QuarantineExec for Arc<GraphExecOwner> {
+    fn quarantine(self) {
+        quarantine_execs(vec![self]);
+    }
+}
+
+/// The production ownership seam for a whole-step backend-issued launch.
+///
+/// This generic bundle is deliberately the implementation of Drop, not a
+/// test-only mirror: the CUDA guard below and CPU-only Sentinel tests both use
+/// this exact state-dependent ownership transition.
+struct BackendIssuedResources<'a, E: QuarantineExec, H, End, Done> {
     issuance: &'a WholeStepIssuance,
-    exec: Option<Arc<GraphExecOwner>>,
-    host_gated: Option<HostGatedFlightGuard>,
-    end: Option<Event>,
-    done_event: Option<PooledEvent>,
+    exec: Option<E>,
+    host_gated: Option<H>,
+    end: Option<End>,
+    done_event: Option<Done>,
     armed: bool,
 }
 
-impl<'a> BackendIssuedGuard<'a> {
+impl<'a, E: QuarantineExec, H, End, Done> BackendIssuedResources<'a, E, H, End, Done> {
     fn new(
         issuance: &'a WholeStepIssuance,
-        exec: Arc<GraphExecOwner>,
-        host_gated: Option<HostGatedFlightGuard>,
-        end: Event,
-        done_event: Option<PooledEvent>,
+        exec: E,
+        host_gated: Option<H>,
+        end: End,
+        done_event: Option<Done>,
     ) -> Self {
         Self { issuance, exec: Some(exec), host_gated, end: Some(end), done_event, armed: true }
     }
@@ -392,7 +409,9 @@ impl<'a> BackendIssuedGuard<'a> {
     }
 }
 
-impl Drop for BackendIssuedGuard<'_> {
+impl<E: QuarantineExec, H, End, Done> Drop
+    for BackendIssuedResources<'_, E, H, End, Done>
+{
     fn drop(&mut self) {
         if !self.armed {
             return;
@@ -406,7 +425,7 @@ impl Drop for BackendIssuedGuard<'_> {
             | WholeStepIssuancePhase::FencedInFlight => {}
         }
         if let Some(exec) = self.exec.take() {
-            quarantine_execs(vec![exec]);
+            exec.quarantine();
         }
         if let Some(guard) = self.host_gated.take() {
             std::mem::forget(guard);
@@ -419,6 +438,14 @@ impl Drop for BackendIssuedGuard<'_> {
         }
     }
 }
+
+type BackendIssuedGuard<'a> = BackendIssuedResources<
+    'a,
+    Arc<GraphExecOwner>,
+    HostGatedFlightGuard,
+    Event,
+    PooledEvent,
+>;
 
 /// A non-empty launch checked against its function and in driver form.
 #[derive(Clone, PartialEq, Eq)]
@@ -4359,6 +4386,103 @@ extern "C" __global__ void touch(unsigned int* out, Words words, unsigned int* s
 #[cfg(test)]
 mod whole_step_issuance_tests {
     use super::*;
+
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Barrier;
+
+    struct P2Sentinel {
+        slot: usize,
+        drops: Arc<[AtomicUsize; 4]>,
+        quarantines: Arc<AtomicUsize>,
+    }
+
+    impl P2Sentinel {
+        fn new(
+            slot: usize,
+            drops: &Arc<[AtomicUsize; 4]>,
+            quarantines: &Arc<AtomicUsize>,
+        ) -> Self {
+            Self {
+                slot,
+                drops: Arc::clone(drops),
+                quarantines: Arc::clone(quarantines),
+            }
+        }
+    }
+
+    impl Drop for P2Sentinel {
+        fn drop(&mut self) {
+            self.drops[self.slot].fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    impl QuarantineExec for P2Sentinel {
+        fn quarantine(self) {
+            self.quarantines.fetch_add(1, Ordering::SeqCst);
+            drop(self);
+        }
+    }
+
+    fn assert_prepared_unwind_drops_owned_resources(host_gated: bool) {
+        let issuance = Arc::new(WholeStepIssuance::default());
+        let drops = Arc::new(std::array::from_fn::<_, 4, _>(|_| AtomicUsize::new(0)));
+        let quarantines = Arc::new(AtomicUsize::new(0));
+        let launch_calls = Arc::new(AtomicUsize::new(0));
+        let synchronize_attempts = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(2));
+
+        let worker_issuance = Arc::clone(&issuance);
+        let worker_drops = Arc::clone(&drops);
+        let worker_quarantines = Arc::clone(&quarantines);
+        let worker_barrier = Arc::clone(&barrier);
+
+        let worker = std::thread::spawn(move || {
+            let panic_result = catch_unwind(AssertUnwindSafe(|| {
+                let host = host_gated.then(|| {
+                    P2Sentinel::new(1, &worker_drops, &worker_quarantines)
+                });
+                let done = host_gated.then(|| {
+                    P2Sentinel::new(3, &worker_drops, &worker_quarantines)
+                });
+                let _guard = BackendIssuedResources::new(
+                    &worker_issuance,
+                    P2Sentinel::new(0, &worker_drops, &worker_quarantines),
+                    host,
+                    P2Sentinel::new(2, &worker_drops, &worker_quarantines),
+                    done,
+                );
+                // The second participant releases this barrier only after the
+                // guard owns every resource. The panic is therefore injected
+                // deterministically before mark_submitting_unknown().
+                worker_barrier.wait();
+                panic!("P2 deterministic panic before submission-state transition");
+            }));
+            assert!(panic_result.is_err());
+        });
+
+        barrier.wait();
+        worker.join().expect("P2 panic worker must be caught, not escape");
+
+        assert_eq!(issuance.phase(), WholeStepIssuancePhase::Prepared);
+        assert_eq!(drops[0].load(Ordering::SeqCst), 1, "exec sentinel must drop once");
+        assert_eq!(drops[1].load(Ordering::SeqCst), usize::from(host_gated), "host-gated sentinel disposition");
+        assert_eq!(drops[2].load(Ordering::SeqCst), 1, "end-event sentinel must drop once");
+        assert_eq!(drops[3].load(Ordering::SeqCst), usize::from(host_gated), "done-event sentinel disposition");
+        assert_eq!(quarantines.load(Ordering::SeqCst), 0, "Prepared must not quarantine");
+        assert_eq!(launch_calls.load(Ordering::SeqCst), 0, "panic boundary must precede graph launch");
+        assert_eq!(synchronize_attempts.load(Ordering::SeqCst), 0, "Prepared cleanup must not synchronize");
+    }
+
+    #[test]
+    fn p2_prepared_unwind_drops_non_host_gated_resources_once() {
+        assert_prepared_unwind_drops_owned_resources(false);
+    }
+
+    #[test]
+    fn p2_prepared_unwind_drops_host_gated_resources_once() {
+        assert_prepared_unwind_drops_owned_resources(true);
+    }
 
     #[test]
     fn issuance_requires_ordered_backend_and_caller_handoff() {
