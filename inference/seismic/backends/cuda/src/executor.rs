@@ -1650,6 +1650,104 @@ mod tests {
     }
 
     #[test]
+    fn partial_upload_failure_and_failed_fence_leak_staging() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let stream = MockStream::new(true);
+        let mut in_flight = InFlightUploads::new(stream.clone());
+        let mut calls = 0;
+
+        let result = enqueue_upload_segments(
+            &mut in_flight,
+            DropCounter(drops.clone()),
+            [(0, 0x1000, 16), (16, 0x2000, 16)],
+            |_, _, _, _| {
+                calls += 1;
+                if calls == 2 {
+                    Err("injected second-segment submission failure")
+                } else {
+                    Ok(())
+                }
+            },
+        );
+
+        assert_eq!(result, Err("injected second-segment submission failure"));
+        assert_eq!(calls, 2);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        drop(in_flight);
+        assert_eq!(stream.syncs.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            drops.load(Ordering::SeqCst),
+            0,
+            "failed fencing must leak staging rather than free a possible DMA source"
+        );
+    }
+
+    #[test]
+    fn partial_upload_unwind_and_failed_fence_leak_staging() {
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let stream = MockStream::new(true);
+        let mut in_flight = InFlightUploads::new(stream.clone());
+        let mut calls = 0;
+
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let _ = enqueue_upload_segments(
+                &mut in_flight,
+                DropCounter(drops.clone()),
+                [(0, 0x1000, 16), (16, 0x2000, 16)],
+                |_, _, _, _| {
+                    calls += 1;
+                    if calls == 2 {
+                        panic!("injected unwind after one segment was enqueued");
+                    }
+                    Ok::<(), &'static str>(())
+                },
+            );
+        }));
+
+        assert!(result.is_err());
+        assert_eq!(calls, 2);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        drop(in_flight);
+        assert_eq!(stream.syncs.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            drops.load(Ordering::SeqCst),
+            0,
+            "unwind plus failed fencing must not free a possible DMA source"
+        );
+    }
+
+    #[test]
+    fn multiple_upload_batches_release_only_after_one_successful_stream_fence() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let stream = MockStream::new(false);
+        let mut in_flight = InFlightUploads::new(stream.clone());
+
+        for destination in [0x1000, 0x2000] {
+            enqueue_upload_segments(
+                &mut in_flight,
+                DropCounter(drops.clone()),
+                [(0, destination, 16)],
+                |_, _, _, _| Ok::<(), &'static str>(()),
+            )
+            .unwrap();
+        }
+
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        assert_eq!(stream.syncs.load(Ordering::SeqCst), 0);
+        in_flight.complete().unwrap();
+        assert_eq!(stream.syncs.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            drops.load(Ordering::SeqCst),
+            2,
+            "all retained staging allocations are released after the fence"
+        );
+        drop(in_flight);
+        assert_eq!(stream.syncs.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
     fn wddm_non_local_headroom_reserves_submission_margin_and_guards_dxgi_lag() {
         use super::wddm_non_local_headroom;
         const MIB: u64 = 1 << 20;
