@@ -4494,6 +4494,103 @@ mod whole_step_issuance_tests {
         assert_prepared_unwind_drops_owned_resources(true);
     }
 
+    fn assert_submitting_unknown_unwind_quarantines_resources(host_gated: bool) {
+        let issuance = Arc::new(WholeStepIssuance::default());
+        let drops = Arc::new(std::array::from_fn::<_, 4, _>(|_| AtomicUsize::new(0)));
+        let quarantines = Arc::new(AtomicUsize::new(0));
+        let launch_calls = Arc::new(AtomicUsize::new(0));
+        let synchronize_attempts = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(2));
+
+        let worker_issuance = Arc::clone(&issuance);
+        let worker_drops = Arc::clone(&drops);
+        let worker_quarantines = Arc::clone(&quarantines);
+        let worker_barrier = Arc::clone(&barrier);
+        let worker_launch_calls = Arc::clone(&launch_calls);
+        let worker_synchronize_attempts = Arc::clone(&synchronize_attempts);
+
+        let worker = std::thread::spawn(move || {
+            let panic_result = catch_unwind(AssertUnwindSafe(|| {
+                let host = host_gated.then(|| {
+                    P2Sentinel::new(1, &worker_drops, &worker_quarantines)
+                });
+                let done = host_gated.then(|| {
+                    P2Sentinel::new(3, &worker_drops, &worker_quarantines)
+                });
+                let _guard = BackendIssuedResources::new(
+                    &worker_issuance,
+                    P2Sentinel::new(0, &worker_drops, &worker_quarantines),
+                    host,
+                    P2Sentinel::new(2, &worker_drops, &worker_quarantines),
+                    done,
+                );
+                // The guard owns all resources before the phase crosses the
+                // conservative "may have been submitted" boundary.
+                worker_barrier.wait();
+                assert!(worker_issuance.mark_submitting_unknown());
+                // Inject immediately after the state transition and before
+                // any graph launch call can occur.
+                panic!("P3 deterministic panic after SubmittingUnknown transition");
+                #[allow(unreachable_code)]
+                {
+                    worker_launch_calls.fetch_add(1, Ordering::SeqCst);
+                    worker_synchronize_attempts.fetch_add(1, Ordering::SeqCst);
+                }
+            }));
+            assert!(panic_result.is_err());
+        });
+
+        barrier.wait();
+        worker.join().expect("P3 panic worker must be caught, not escape");
+
+        assert_eq!(
+            issuance.phase(),
+            WholeStepIssuancePhase::SubmittingUnknown,
+            "the injected unwind must occur after the conservative transition"
+        );
+        assert_eq!(
+            drops[0].load(Ordering::SeqCst),
+            1,
+            "the executable sentinel must be terminalized by quarantine exactly once"
+        );
+        assert_eq!(
+            drops[1].load(Ordering::SeqCst),
+            0,
+            "a host-gated flight sentinel must be retained, not ordinarily dropped"
+        );
+        assert_eq!(
+            drops[2].load(Ordering::SeqCst),
+            0,
+            "the end-event sentinel must be retained, not ordinarily dropped"
+        );
+        assert_eq!(
+            drops[3].load(Ordering::SeqCst),
+            0,
+            "a done-event sentinel must be retained, not ordinarily dropped"
+        );
+        assert_eq!(
+            quarantines.load(Ordering::SeqCst),
+            1,
+            "the executable must enter quarantine exactly once"
+        );
+        assert_eq!(launch_calls.load(Ordering::SeqCst), 0, "injection precedes graph launch");
+        assert_eq!(
+            synchronize_attempts.load(Ordering::SeqCst),
+            0,
+            "quarantine must not attempt a blocking stream synchronization"
+        );
+    }
+
+    #[test]
+    fn p3_submitting_unknown_unwind_quarantines_non_host_gated_resources() {
+        assert_submitting_unknown_unwind_quarantines_resources(false);
+    }
+
+    #[test]
+    fn p3_submitting_unknown_unwind_quarantines_host_gated_resources() {
+        assert_submitting_unknown_unwind_quarantines_resources(true);
+    }
+
     #[test]
     fn issuance_requires_ordered_backend_and_caller_handoff() {
         let state = WholeStepIssuance::default();
