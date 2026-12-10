@@ -387,7 +387,7 @@ impl<'a> BackendIssuedGuard<'a> {
 
     fn disarm(&mut self) {
         self.armed = false;
-        self.exec.take();
+        drop(self.exec.take());
     }
 }
 
