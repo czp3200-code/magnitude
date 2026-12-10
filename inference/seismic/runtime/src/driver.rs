@@ -2735,14 +2735,34 @@ mod phase_a2_1_f3_subprocess_tests {
             .output()
             .expect("F3 child test process must start");
 
-        assert!(
-            !output.status.success(),
-            "the child must abort/fail when WholeStepHostGuard::drop panics during unwind; stdout: {}; stderr: {}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
-        );
+        // Preserve the child's complete diagnostic stream in the parent CI log.
+        eprintln!("F3_CHILD_STDOUT_BEGIN");
+        eprintln!("{}", String::from_utf8_lossy(&output.stdout));
+        eprintln!("F3_CHILD_STDOUT_END");
+        eprintln!("F3_CHILD_STDERR_BEGIN");
+        eprintln!("{}", String::from_utf8_lossy(&output.stderr));
+        eprintln!("F3_CHILD_STDERR_END");
 
         let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success(),
+            "the child must not exit successfully; status: {:?}; stderr: {stderr}",
+            output.status,
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            assert_eq!(
+                output.status.signal(),
+                Some(6),
+                "the child must terminate from SIGABRT after the second panic; status: {:?}; stderr: {stderr}",
+                output.status,
+            );
+        }
+        assert!(
+            stderr.contains("thread panicked while processing panic. aborting."),
+            "child stderr must prove Rust's double-panic abort path; stderr: {stderr}"
+        );
         assert!(
             stderr.contains("F3 injected mutex poison"),
             "child stderr must prove the mutex was poisoned; stderr: {stderr}"
