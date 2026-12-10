@@ -8676,14 +8676,14 @@ pub struct CompiledWholeStep {
 
 /// Caller-side owner retained until a backend submission has been accepted
 /// and the tracker has installed its completion fence.
-struct WholeStepCallerGuard<'a, T> {
+struct WholeStepCallerGuard<'a, T: ?Sized> {
     issuance: &'a seismic_cuda::direct::WholeStepIssuance,
     permit: Option<crate::driver::WholeStepLaunchPermit>,
     retained: Option<Arc<T>>,
     armed: bool,
 }
 
-impl<'a, T> WholeStepCallerGuard<'a, T> {
+impl<'a, T: ?Sized> WholeStepCallerGuard<'a, T> {
     fn new(
         issuance: &'a seismic_cuda::direct::WholeStepIssuance,
         permit: crate::driver::WholeStepLaunchPermit,
@@ -8721,7 +8721,7 @@ impl<'a, T> WholeStepCallerGuard<'a, T> {
     }
 }
 
-impl<T> Drop for WholeStepCallerGuard<'_, T> {
+impl<T: ?Sized> Drop for WholeStepCallerGuard<'_, T> {
     fn drop(&mut self) {
         if !self.armed {
             return;
@@ -8817,6 +8817,10 @@ impl CompiledWholeStep {
                 );
                 let completion = submission.completion();
                 if !caller_guard.finish_ok(completion, self.has_writes) {
+                    // The backend has issued work and this submission owns its
+                    // completion event. Its Drop may synchronize a stream parked
+                    // behind a host gate, so a failed handoff must retain it.
+                    std::mem::forget(submission);
                     return Err(CallError::Execution(ExecutionError::SubmissionFailed(
                         "whole-step caller ownership handoff failed".into(),
                     )));
