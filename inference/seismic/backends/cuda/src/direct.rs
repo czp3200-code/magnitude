@@ -2832,16 +2832,25 @@ impl DirectBatch {
                 "invalid whole-step issuance phase before GraphLaunch".into(),
             )));
         }
-        if let Err(error) = graph.exec.raw().launch(&stream) {
-            issuance.mark_not_submitted();
-            return Err(WholeStepLaunchError::NotSubmitted(submission(error)));
-        }
-        // --- GPU graph is now in flight (may be parked at start_gate). ---
-        // Publish this before any event record, flush, allocation, or callback.
-        if !issuance.mark_issued_unfenced() {
-            return Err(WholeStepLaunchError::IssuedUnfenced(ExecutionError::SubmissionFailed(
-                "whole-step issuance phase transition failed after GraphLaunch".into(),
-            )));
+        match graph.exec.raw().launch_with_outcome(&stream) {
+            Ok(()) => {
+                // --- GPU graph is now in flight (may be parked at start_gate). ---
+                if !issuance.mark_issued_unfenced() {
+                    return Err(WholeStepLaunchError::IssuedUnfenced(ExecutionError::SubmissionFailed(
+                        "whole-step issuance phase transition failed after GraphLaunch".into(),
+                    )));
+                }
+            }
+            Err(driver::GraphLaunchError::NotSubmitted(error)) => {
+                issuance.mark_not_submitted();
+                return Err(WholeStepLaunchError::NotSubmitted(submission(error)));
+            }
+            Err(driver::GraphLaunchError::OutcomeUnknown(error)) => {
+                // A CUDA error returned by cuGraphLaunch may surface an earlier
+                // asynchronous failure; it is not evidence that this graph was not issued.
+                issuance.mark_issued_unfenced();
+                return Err(WholeStepLaunchError::IssuedUnfenced(submission(error)));
+            }
         }
         let post_launch: Result<(), ExecutionError> = (|| {
             if inject_post_launch_event_fail {
@@ -2981,11 +2990,12 @@ impl DirectBatch {
 /// Outcome of [`DirectBatch::launch_whole_step_no_sync`].
 #[derive(Debug)]
 pub enum WholeStepLaunchError {
-    /// Failed before `cuGraphLaunch` succeeded (nothing submitted on stream).
+    /// Failure proven to precede the driver GraphLaunch call, or a documented
+    /// driver pre-issue failure.
     NotSubmitted(ExecutionError),
-    /// `cuGraphLaunch` succeeded, but post-launch event recording or flush
-    /// failed. The stream was NOT synchronized; the caller must treat the
-    /// launch as `Uncertain` and retain all graph/backing resources across `Drop`.
+    /// GraphLaunch may have issued work, but no completion fence was safely
+    /// established (including ambiguous errors returned by the driver call).
+    /// The stream was NOT synchronized; owners must be retained across Drop.
     IssuedUnfenced(ExecutionError),
 }
 
