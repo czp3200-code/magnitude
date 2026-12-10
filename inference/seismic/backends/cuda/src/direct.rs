@@ -4436,6 +4436,10 @@ mod whole_step_issuance_tests {
         let worker_drops = Arc::clone(&drops);
         let worker_quarantines = Arc::clone(&quarantines);
         let worker_barrier = Arc::clone(&barrier);
+        let worker_launch_calls = Arc::clone(&launch_calls);
+        let worker_synchronize_attempts = Arc::clone(&synchronize_attempts);
+        let inject_panic = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let worker_inject_panic = Arc::clone(&inject_panic);
 
         let worker = std::thread::spawn(move || {
             let panic_result = catch_unwind(AssertUnwindSafe(|| {
@@ -4456,7 +4460,13 @@ mod whole_step_issuance_tests {
                 // guard owns every resource. The panic is therefore injected
                 // deterministically before mark_submitting_unknown().
                 worker_barrier.wait();
-                panic!("P2 deterministic panic before submission-state transition");
+                if worker_inject_panic.load(Ordering::SeqCst) {
+                    panic!("P2 deterministic panic before submission-state transition");
+                }
+                if worker_issuance.mark_submitting_unknown() {
+                    worker_launch_calls.fetch_add(1, Ordering::SeqCst);
+                    worker_synchronize_attempts.fetch_add(1, Ordering::SeqCst);
+                }
             }));
             assert!(panic_result.is_err());
         });
@@ -4466,7 +4476,7 @@ mod whole_step_issuance_tests {
 
         assert_eq!(issuance.phase(), WholeStepIssuancePhase::Prepared);
         assert_eq!(drops[0].load(Ordering::SeqCst), 1, "exec sentinel must drop once");
-        assert_eq!(drops[1].load(Ordering::SeqCst), usize::from(host_gated), "host-gated sentinel disposition");
+        assert_eq!(drops[1].load(Ordering::SeqCst), (if host_gated { 1 } else { 0 }), "host-gated sentinel disposition");
         assert_eq!(drops[2].load(Ordering::SeqCst), 1, "end-event sentinel must drop once");
         assert_eq!(drops[3].load(Ordering::SeqCst), usize::from(host_gated), "done-event sentinel disposition");
         assert_eq!(quarantines.load(Ordering::SeqCst), 0, "Prepared must not quarantine");
