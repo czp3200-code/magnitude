@@ -1483,7 +1483,7 @@ fn synchronization_error(error: DriverError) -> ExecutionError {
 
 #[cfg(test)]
 mod tests {
-    use super::{InFlightUploads, PendingStream};
+    use super::{enqueue_upload_segments, InFlightUploads, PendingStream};
     use crate::driver::DriverError;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Arc;
