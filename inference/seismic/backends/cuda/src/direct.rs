@@ -4494,20 +4494,6 @@ mod whole_step_issuance_tests {
         assert_prepared_unwind_drops_owned_resources(true);
     }
 
-    struct P3HostGateSentinel {
-        drops: Arc<[AtomicUsize; 4]>,
-        waiter_release: Option<std::sync::mpsc::SyncSender<()>>,
-    }
-
-    impl Drop for P3HostGateSentinel {
-        fn drop(&mut self) {
-            self.drops[1].fetch_add(1, Ordering::SeqCst);
-            if let Some(waiter_release) = self.waiter_release.take() {
-                let _ = waiter_release.send(());
-            }
-        }
-    }
-
     fn assert_submitting_unknown_unwind_quarantines_resources(
         host_gated: bool,
         pending_waiter: bool,
@@ -4517,30 +4503,24 @@ mod whole_step_issuance_tests {
         let quarantines = Arc::new(AtomicUsize::new(0));
         let launch_calls = Arc::new(AtomicUsize::new(0));
         let synchronize_attempts = Arc::new(AtomicUsize::new(0));
+        let stack = Arc::new(driver::StackGrowth::default());
         let barrier = Arc::new(Barrier::new(2));
+        let (worker_ready_tx, worker_ready_rx) = std::sync::mpsc::channel();
 
-        let (waiter_sender, waiter_receiver) = if host_gated && pending_waiter {
-            let (sender, receiver) = std::sync::mpsc::sync_channel(1);
-            (Some(sender), Some(receiver))
-        } else {
-            (None, None)
-        };
         let worker_issuance = Arc::clone(&issuance);
         let worker_drops = Arc::clone(&drops);
         let worker_quarantines = Arc::clone(&quarantines);
+        let worker_stack = Arc::clone(&stack);
         let worker_barrier = Arc::clone(&barrier);
-        let worker_launch_calls = Arc::clone(&launch_calls);
-        let worker_synchronize_attempts = Arc::clone(&synchronize_attempts);
-        let worker_inject_panic = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let inject_panic = Arc::clone(&worker_inject_panic);
 
         let worker = std::thread::spawn(move || {
             let panic_result = catch_unwind(AssertUnwindSafe(|| {
+                // This is the production HostGatedFlightGuard backed by the
+                // production StackGrowth::MemoryGate, not a test sentinel.
                 let host = if host_gated {
-                    Some(P3HostGateSentinel {
-                        drops: Arc::clone(&worker_drops),
-                        waiter_release: waiter_sender,
-                    })
+                    Some(driver::StackGrowth::begin_host_gated_flight_for_test(
+                        &worker_stack,
+                    ))
                 } else {
                     None
                 };
@@ -4554,69 +4534,98 @@ mod whole_step_issuance_tests {
                     P2Sentinel::new(2, &worker_drops, &worker_quarantines),
                     done,
                 );
-                // The guard owns all resources before the phase crosses the
-                // conservative "may have been submitted" boundary.
+                worker_ready_tx.send(()).expect("test coordinator remains alive");
                 worker_barrier.wait();
                 assert!(worker_issuance.mark_submitting_unknown());
-                // Inject immediately after the state transition and before
-                // any graph launch call can occur.
-                if inject_panic.load(Ordering::SeqCst) {
-                    panic!("P3 deterministic panic after SubmittingUnknown transition");
-                }
-                worker_launch_calls.fetch_add(1, Ordering::SeqCst);
-                worker_synchronize_attempts.fetch_add(1, Ordering::SeqCst);
+                // Inject immediately after the conservative transition and
+                // before any graph launch call can occur.
+                panic!("P3 deterministic panic after SubmittingUnknown transition");
             }));
             assert!(panic_result.is_err());
         });
 
+        worker_ready_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("worker must own BackendIssuedResources before waiter starts");
+
+        // Start a genuine waiter only after the host-gated flight permit is
+        // held. The waiter signals entry before calling the production
+        // changing_memory path; the state counter is the deterministic barrier
+        // proving it has actually reached MemoryGate::wait().
+        let waiter = if host_gated && pending_waiter {
+            let waiter_stack = Arc::clone(&stack);
+            let (started_tx, started_rx) = std::sync::mpsc::channel();
+            let (acquired_tx, acquired_rx) = std::sync::mpsc::channel();
+            let waiter_thread = std::thread::spawn(move || {
+                started_tx.send(()).expect("test coordinator remains alive");
+                let _changing = waiter_stack.changing_memory_for_test();
+                acquired_tx.send(()).expect("test coordinator remains alive");
+            });
+            started_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("waiter thread must start");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while stack.changing_memory_waiters_for_test() == 0 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "changing_memory waiter never entered the production MemoryGate"
+                );
+                std::thread::yield_now();
+            }
+            Some((waiter_thread, acquired_rx))
+        } else {
+            None
+        };
+
         barrier.wait();
-        worker.join().expect("P3 panic worker must be caught, not escape");
+        worker.join().expect("P3 panic worker must be caught and joined");
 
         assert_eq!(
             issuance.phase(),
             WholeStepIssuancePhase::SubmittingUnknown,
             "the injected unwind must occur after the conservative transition"
         );
-        assert_eq!(
-            drops[0].load(Ordering::SeqCst),
-            1,
-            "the executable sentinel must be terminalized by quarantine exactly once"
-        );
-        assert_eq!(
-            drops[1].load(Ordering::SeqCst),
-            0,
-            "a host-gated flight sentinel must be retained, not ordinarily dropped"
-        );
-        assert_eq!(
-            drops[2].load(Ordering::SeqCst),
-            0,
-            "the end-event sentinel must be retained, not ordinarily dropped"
-        );
-        assert_eq!(
-            drops[3].load(Ordering::SeqCst),
-            0,
-            "a done-event sentinel must be retained, not ordinarily dropped"
-        );
-        assert_eq!(
-            quarantines.load(Ordering::SeqCst),
-            1,
-            "the executable must enter quarantine exactly once"
-        );
+        assert_eq!(drops[0].load(Ordering::SeqCst), 1,
+            "the executable sentinel must be terminalized by quarantine exactly once");
+        assert_eq!(drops[1].load(Ordering::SeqCst), 0,
+            "the host-gated permit must not be ordinarily dropped");
+        assert_eq!(drops[2].load(Ordering::SeqCst), 0,
+            "the end-event sentinel must be retained, not ordinarily dropped");
+        assert_eq!(drops[3].load(Ordering::SeqCst), 0,
+            "the done-event sentinel must be retained, not ordinarily dropped");
+        assert_eq!(quarantines.load(Ordering::SeqCst), 1,
+            "the executable must enter quarantine exactly once");
         assert_eq!(launch_calls.load(Ordering::SeqCst), 0, "injection precedes graph launch");
-        assert_eq!(
-            synchronize_attempts.load(Ordering::SeqCst),
-            0,
-            "quarantine must not attempt a blocking stream synchronization"
-        );
+        assert_eq!(synchronize_attempts.load(Ordering::SeqCst), 0,
+            "quarantine must not attempt a blocking stream synchronization");
 
-        if let Some(waiter_receiver) = waiter_receiver {
+        if host_gated {
+            assert_eq!(stack.active_host_gated_for_test(), 1,
+                "unwind must retain the real MemoryGate flight permit");
+        }
+
+        if let Some((waiter_thread, acquired_rx)) = waiter {
             assert!(
                 matches!(
-                    waiter_receiver.recv_timeout(std::time::Duration::from_millis(100)),
+                    acquired_rx.recv_timeout(std::time::Duration::from_millis(100)),
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout)
                 ),
-                "a pending host waiter must not be released by the quarantined guard"
+                "a real changing_memory waiter must remain blocked after SubmittingUnknown unwind"
             );
+
+            // The production contract intentionally leaks this permit because
+            // submission may have reached the GPU. Test-only teardown runs only
+            // after the retention assertion, allowing deterministic wakeup and
+            // join verification without stranding a test thread.
+            stack.release_one_forgotten_flight_for_test();
+            acquired_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("test teardown must wake the real changing_memory waiter");
+            waiter_thread.join().expect("real waiter thread must be joined");
+            assert_eq!(stack.active_host_gated_for_test(), 0);
+        } else if host_gated {
+            stack.release_one_forgotten_flight_for_test();
+            assert_eq!(stack.active_host_gated_for_test(), 0);
         }
     }
 
