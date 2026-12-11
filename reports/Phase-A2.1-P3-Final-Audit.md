@@ -245,3 +245,52 @@ Commit `03b95789c303a756a35c0ad53f5e642830b43611` updates the P3 teardown commen
 ### Gate
 
 Latest reviewed source HEAD: `03b95789c303a756a35c0ad53f5e642830b43611` (followed by this report-only commit). Exact-head CI remains mandatory. P3 remains NOT ACCEPTED and P4 remains PROHIBITED until fresh compile and test evidence is obtained for the final audit HEAD.
+
+
+## 11. Latest-head revalidation and Run #54 exit-128 classification (2026-12-11)
+
+### Re-read refs and PR
+
+- PR #1: Open / Draft / Unmerged; base `production/phase-a2-dual-guard`; head `audit/phase-a2-1-panic-matrix-daa0be`.
+- PR head at this revalidation: `a7d197e40d4a1915c73af4321d43359c27144eab`.
+- Production base SHA: `99a77ff7ed72f7fd99a59975e71928618e07f25b`.
+- Frozen production baseline: `4204b9fd60f29e57ce923616be6265fe9e7fa899`.
+- A direct compare from frozen baseline to production HEAD reports exactly one commit ahead, zero behind, and the sole changed file is `inference/seismic/backends/cuda/src/direct.rs`. No production ref was updated.
+
+### Run #54 exit code 128: confirmed cleanup-stage warning
+
+The fetched Run #54 job log identifies the Git exit code 128 during the post-job cleanup of `actions/checkout`, after the production compile and test steps had completed:
+
+```text
+git submodule foreach ... core.sshCommand ...
+fatal: No url found for submodule path 'inference/native/llama-cpp-rs' in .gitmodules
+The process '/usr/bin/git' failed with exit code 128
+```
+
+The same job reports conclusion `success`; its patch-whitespace, compile, and test steps all completed successfully. The test log includes `380 passed; 0 failed; 13 ignored` for one test binary and the compile-fail test also passed. Therefore the exit 128 is classified as a checkout post-job submodule-cleanup/configuration warning, not as a failed Rust compile or test command. This does not upgrade Run #54 into evidence for the current P3 HEAD: its tested SHA remains the historical `520e4ce9d6683fe272e06763fef87238a73ee920`, predating the P3 waiter and teardown changes.
+
+### Latest HEAD CI evidence
+
+Fresh lookups for exact PR head `a7d197e40d4a1915c73af4321d43359c27144eab` returned:
+- Push workflow runs: none.
+- Pull-request workflow runs: none.
+- Combined commit statuses: none.
+
+The production-base workflow file has a matching `pull_request` base-branch filter and no path filter excluding the CUDA source. The PR remains same-repository and mergeable. The available GitHub connector exposes workflow-run lookup and job-log retrieval but no workflow-dispatch action; no authorized push/synchronize event can be generated from this session. The precise event credential/approval cause remains unproven. This limitation is recorded rather than claiming a run was triggered.
+
+### P3 source / teardown inspection
+
+The audit-branch source contains the real waiter test and `P3TestTeardown` failure-path owner. The waiter enters the `changing_memory_for_test()` path and the test waits for the production MemoryGate waiter counter before releasing the worker. Teardown releases the worker rendezvous, waits a bounded two seconds for worker completion before joining, retires the deliberately retained test permit only after worker completion, and waits for the waiter completion signal before joining. On timeout it detaches the affected thread and returns cleanup failure rather than hanging indefinitely; `Drop` is best-effort and does not panic during an existing unwind. These are source-inspection findings only: because no workflow run exists for the latest audit HEAD, the updated P3 tests remain uncompiled and unexecuted by CI.
+
+### Updated disposition
+
+- Run #54: Rust compile/test steps passed on historical SHA; exit 128 came from post-checkout submodule cleanup.
+- Latest P3 HEAD compile: NOT VERIFIED.
+- Latest P3 HEAD tests: NOT VERIFIED.
+- P3: NOT ACCEPTED.
+- P4: PROHIBITED.
+- Production branch: READ-ONLY.
+- Frozen production commit: UNCHANGED.
+- PR #1: KEEP OPEN / DRAFT / UNMERGED.
+
+The next gate remains a real, authorized Actions-triggering event for the reviewed P3 source, followed by inspection of the exact-head job steps and logs for both required Rust commands. Do not treat Run #54 as current evidence.
