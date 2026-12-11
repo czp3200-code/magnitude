@@ -4388,7 +4388,7 @@ mod whole_step_issuance_tests {
     use super::*;
 
     use std::panic::{catch_unwind, AssertUnwindSafe};
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
     use std::sync::Barrier;
 
     struct P2Sentinel {
@@ -4512,6 +4512,10 @@ mod whole_step_issuance_tests {
         let worker_quarantines = Arc::clone(&quarantines);
         let worker_stack = Arc::clone(&stack);
         let worker_barrier = Arc::clone(&barrier);
+        let worker_launch_calls = Arc::clone(&launch_calls);
+        let worker_synchronize_attempts = Arc::clone(&synchronize_attempts);
+        let inject_panic = Arc::new(AtomicBool::new(true));
+        let worker_inject_panic = Arc::clone(&inject_panic);
 
         let worker = std::thread::spawn(move || {
             let panic_result = catch_unwind(AssertUnwindSafe(|| {
@@ -4539,7 +4543,11 @@ mod whole_step_issuance_tests {
                 assert!(worker_issuance.mark_submitting_unknown());
                 // Inject immediately after the conservative transition and
                 // before any graph launch call can occur.
-                panic!("P3 deterministic panic after SubmittingUnknown transition");
+                if worker_inject_panic.load(Ordering::SeqCst) {
+                    panic!("P3 deterministic panic after SubmittingUnknown transition");
+                }
+                worker_launch_calls.fetch_add(1, Ordering::SeqCst);
+                worker_synchronize_attempts.fetch_add(1, Ordering::SeqCst);
             }));
             assert!(panic_result.is_err());
         });
