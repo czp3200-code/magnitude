@@ -4494,9 +4494,11 @@ mod whole_step_issuance_tests {
     }
 
     // Failure-path owner for the real waiter test. If an assertion or timeout
-    // unwinds the coordinator, Drop releases the worker rendezvous, joins the
-    // worker, retires only the intentionally forgotten test permit, and joins
-    // the waiter. Production resource Drop behavior is not changed.
+    // unwinds the coordinator, Drop releases the worker rendezvous, boundedly
+    // joins the worker, retires only the intentionally forgotten test permit
+    // after worker completion, and boundedly joins the waiter. A timed-out
+    // thread is detached rather than blocking teardown forever. Production
+    // resource Drop behavior is not changed.
     struct P3TestTeardown {
         stack: Arc<driver::StackGrowth>,
         continue_tx: Option<std::sync::mpsc::Sender<()>>,
