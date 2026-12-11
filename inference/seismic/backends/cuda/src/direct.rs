@@ -4435,7 +4435,6 @@ mod whole_step_issuance_tests {
         let worker_issuance = Arc::clone(&issuance);
         let worker_drops = Arc::clone(&drops);
         let worker_quarantines = Arc::clone(&quarantines);
-        let worker_barrier = Arc::clone(&barrier);
         let worker_launch_calls = Arc::clone(&launch_calls);
         let worker_synchronize_attempts = Arc::clone(&synchronize_attempts);
         let inject_panic = Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -4494,6 +4493,57 @@ mod whole_step_issuance_tests {
         assert_prepared_unwind_drops_owned_resources(true);
     }
 
+    // Failure-path owner for the real waiter test. If an assertion or timeout
+    // unwinds the coordinator, Drop releases the worker rendezvous, joins the
+    // worker, retires only the intentionally forgotten test permit, and joins
+    // the waiter. Production resource Drop behavior is not changed.
+    struct P3TestTeardown {
+        stack: Arc<driver::StackGrowth>,
+        continue_tx: Option<std::sync::mpsc::Sender<()>>,
+        worker: Option<std::thread::JoinHandle<()>>,
+        waiter: Option<(std::thread::JoinHandle<()>, std::sync::mpsc::Receiver<()>)>,
+    }
+
+    impl P3TestTeardown {
+        fn new(stack: Arc<driver::StackGrowth>, continue_tx: std::sync::mpsc::Sender<()>, worker: std::thread::JoinHandle<()>) -> Self {
+            Self { stack, continue_tx: Some(continue_tx), worker: Some(worker), waiter: None }
+        }
+        fn set_waiter(&mut self, waiter: std::thread::JoinHandle<()>, acquired_rx: std::sync::mpsc::Receiver<()>) {
+            self.waiter = Some((waiter, acquired_rx));
+        }
+        fn release_worker(&mut self) {
+            if let Some(tx) = self.continue_tx.take() { let _ = tx.send(()); }
+        }
+        fn join_worker(&mut self) -> bool {
+            self.worker.take().map_or(true, |worker| worker.join().is_ok())
+        }
+        fn waiter_remains_blocked(&self) -> bool {
+            let Some((_, rx)) = &self.waiter else { return true; };
+            matches!(rx.recv_timeout(std::time::Duration::from_millis(100)), Err(std::sync::mpsc::RecvTimeoutError::Timeout))
+        }
+        fn cleanup(&mut self) -> bool {
+            self.release_worker();
+            let worker_ok = self.join_worker();
+            // Only after the worker has unwound may the test retire its retained
+            // permit. This is test teardown, not a production permit release.
+            let permit_ok = if self.stack.active_host_gated_for_test() > 0 {
+                std::panic::catch_unwind(AssertUnwindSafe(|| self.stack.release_one_forgotten_flight_for_test())).is_ok()
+            } else { true };
+            let waiter_ok = if let Some((waiter, rx)) = self.waiter.take() {
+                let woke = rx.recv_timeout(std::time::Duration::from_secs(2)).is_ok();
+                woke && waiter.join().is_ok()
+            } else { true };
+            worker_ok && permit_ok && waiter_ok
+        }
+    }
+
+    impl Drop for P3TestTeardown {
+        fn drop(&mut self) {
+            // Never panic from Drop while another assertion is unwinding.
+            let _ = self.cleanup();
+        }
+    }
+
     fn assert_submitting_unknown_unwind_quarantines_resources(
         host_gated: bool,
         pending_waiter: bool,
@@ -4504,8 +4554,8 @@ mod whole_step_issuance_tests {
         let launch_calls = Arc::new(AtomicUsize::new(0));
         let synchronize_attempts = Arc::new(AtomicUsize::new(0));
         let stack = Arc::new(driver::StackGrowth::default());
-        let barrier = Arc::new(Barrier::new(2));
         let (worker_ready_tx, worker_ready_rx) = std::sync::mpsc::channel();
+        let (worker_continue_tx, worker_continue_rx) = std::sync::mpsc::channel();
 
         let worker_issuance = Arc::clone(&issuance);
         let worker_drops = Arc::clone(&drops);
@@ -4539,7 +4589,7 @@ mod whole_step_issuance_tests {
                     done,
                 );
                 worker_ready_tx.send(()).expect("test coordinator remains alive");
-                worker_barrier.wait();
+                worker_continue_rx.recv().expect("test teardown releases worker rendezvous");
                 assert!(worker_issuance.mark_submitting_unknown());
                 // Inject immediately after the conservative transition and
                 // before any graph launch call can occur.
@@ -4552,6 +4602,7 @@ mod whole_step_issuance_tests {
             assert!(panic_result.is_err());
         });
 
+        let mut teardown = P3TestTeardown::new(Arc::clone(&stack), worker_continue_tx, worker);
         worker_ready_rx
             .recv_timeout(std::time::Duration::from_secs(2))
             .expect("worker must own BackendIssuedResources before waiter starts");
@@ -4560,7 +4611,7 @@ mod whole_step_issuance_tests {
         // held. The waiter signals entry before calling the production
         // changing_memory path; the state counter is the deterministic barrier
         // proving it has actually reached MemoryGate::wait().
-        let waiter = if host_gated && pending_waiter {
+        let waiter_started = if host_gated && pending_waiter {
             let waiter_stack = Arc::clone(&stack);
             let (started_tx, started_rx) = std::sync::mpsc::channel();
             let (acquired_tx, acquired_rx) = std::sync::mpsc::channel();
@@ -4580,13 +4631,14 @@ mod whole_step_issuance_tests {
                 );
                 std::thread::yield_now();
             }
-            Some((waiter_thread, acquired_rx))
+            teardown.set_waiter(waiter_thread, acquired_rx);
+            true
         } else {
-            None
+            false
         };
 
-        barrier.wait();
-        worker.join().expect("P3 panic worker must be caught and joined");
+        teardown.release_worker();
+        assert!(teardown.join_worker(), "P3 panic worker must be caught and joined");
 
         assert_eq!(
             issuance.phase(),
@@ -4612,27 +4664,14 @@ mod whole_step_issuance_tests {
                 "unwind must retain the real MemoryGate flight permit");
         }
 
-        if let Some((waiter_thread, acquired_rx)) = waiter {
-            assert!(
-                matches!(
-                    acquired_rx.recv_timeout(std::time::Duration::from_millis(100)),
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-                ),
-                "a real changing_memory waiter must remain blocked after SubmittingUnknown unwind"
-            );
+        if waiter_started {
+            assert!(teardown.waiter_remains_blocked(),
+                "a real changing_memory waiter must remain blocked after SubmittingUnknown unwind");
+        }
 
-            // The production contract intentionally leaks this permit because
-            // submission may have reached the GPU. Test-only teardown runs only
-            // after the retention assertion, allowing deterministic wakeup and
-            // join verification without stranding a test thread.
-            stack.release_one_forgotten_flight_for_test();
-            acquired_rx
-                .recv_timeout(std::time::Duration::from_secs(2))
-                .expect("test teardown must wake the real changing_memory waiter");
-            waiter_thread.join().expect("real waiter thread must be joined");
-            assert_eq!(stack.active_host_gated_for_test(), 0);
-        } else if host_gated {
-            stack.release_one_forgotten_flight_for_test();
+        assert!(teardown.cleanup(),
+            "test-only teardown must release its retained permit and join all waiter threads");
+        if host_gated {
             assert_eq!(stack.active_host_gated_for_test(), 0);
         }
     }
