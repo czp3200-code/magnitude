@@ -2657,3 +2657,127 @@ mod physical_slot_tests {
         drop(permit_c);
     }
 }
+
+
+#[cfg(test)]
+mod phase_a2_1_p0_tests {
+    use super::*;
+
+    #[test]
+    fn p0_unwind_after_permit_before_caller_guard_balances_once() {
+        let tracker = Arc::new(WholeStepTracker::default());
+        let permit = tracker
+            .acquire_for_launch(true)
+            .expect("initial whole-step permit");
+
+        assert_eq!(tracker.state.lock().unwrap().encoding, 1);
+
+        let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _permit = permit;
+            panic!("P0: unwind after permit acquisition and before caller guard creation");
+        }));
+        assert!(unwind.is_err(), "the injection must unwind");
+
+        let state = tracker.state.lock().unwrap();
+        assert_eq!(state.encoding, 0, "permit Drop must balance encoding exactly once");
+        assert!(
+            state.quarantined.is_none(),
+            "a permit that was never submitted must not quarantine the tracker"
+        );
+    }
+}
+
+
+#[cfg(test)]
+mod phase_a2_1_f3_subprocess_tests {
+    use super::*;
+    use std::process::Command;
+
+    const CHILD_ENV: &str = "MAGNITUDE_F3_DOUBLE_PANIC_CHILD";
+
+    // This test is invoked by the parent test in a separate test-harness
+    // process. It intentionally must not be caught in-process: the second
+    // panic from the real WholeStepHostGuard::drop is expected to abort.
+    #[test]
+    fn f3_child_double_panic_aborts_process() {
+        if std::env::var_os(CHILD_ENV).as_deref() != Some(std::ffi::OsStr::new("1")) {
+            return;
+        }
+
+        let tracker = Arc::new(WholeStepTracker::default());
+        let host_guard = tracker
+            .acquire_host(false, false)
+            .expect("child must acquire the real whole-step host guard");
+
+        // Poison the exact tracker mutex while preserving the acquired host
+        // guard. Its subsequent Drop will encounter PoisonError::expect.
+        let poison = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _state = tracker.state.lock().expect("initial tracker lock");
+            panic!("F3 injected mutex poison");
+        }));
+        assert!(poison.is_err(), "the tracker mutex must be poisoned");
+
+        let _host_guard = host_guard;
+        panic!("F3 primary panic while WholeStepHostGuard is live");
+    }
+
+    #[test]
+    fn f3_whole_step_host_guard_second_panic_is_isolated_in_child_process() {
+        let executable = std::env::current_exe()
+            .expect("the current Rust test executable must be available");
+        let output = Command::new(executable)
+            .args([
+                "--exact",
+                "driver::phase_a2_1_f3_subprocess_tests::f3_child_double_panic_aborts_process",
+                "--nocapture",
+            ])
+            .env(CHILD_ENV, "1")
+            .output()
+            .expect("F3 child test process must start");
+
+        // Preserve the child's complete diagnostic stream in the parent CI log.
+        eprintln!("F3_CHILD_STDOUT_BEGIN");
+        eprintln!("{}", String::from_utf8_lossy(&output.stdout));
+        eprintln!("F3_CHILD_STDOUT_END");
+        eprintln!("F3_CHILD_STDERR_BEGIN");
+        eprintln!("{}", String::from_utf8_lossy(&output.stderr));
+        eprintln!("F3_CHILD_STDERR_END");
+
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success(),
+            "the child must not exit successfully; status: {:?}; stderr: {stderr}",
+            output.status,
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            assert_eq!(
+                output.status.signal(),
+                Some(6),
+                "the child must terminate from SIGABRT after the second panic; status: {:?}; stderr: {stderr}",
+                output.status,
+            );
+        }
+        assert!(
+            stderr.contains("stack backtrace:"),
+            "child stderr must include the second-panic backtrace; stderr: {stderr}"
+        );
+        assert!(
+            stderr.contains("<seismic_runtime::driver::WholeStepHostGuard as core::ops::drop::Drop>::drop"),
+            "child stderr must identify the real WholeStepHostGuard::drop frame; stderr: {stderr}"
+        );
+        assert!(
+            stderr.contains("F3 injected mutex poison"),
+            "child stderr must prove the mutex was poisoned; stderr: {stderr}"
+        );
+        assert!(
+            stderr.contains("F3 primary panic while WholeStepHostGuard is live"),
+            "child stderr must prove the primary unwind began; stderr: {stderr}"
+        );
+        assert!(
+            stderr.contains("whole-step hazard lock poisoned"),
+            "child stderr must prove the real guard Drop hit the poisoned lock; stderr: {stderr}"
+        );
+    }
+}

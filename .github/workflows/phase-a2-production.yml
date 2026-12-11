@@ -4,9 +4,11 @@ on:
   push:
     branches:
       - production/phase-a2-dual-guard
+      - audit/phase-a2-1-panic-matrix-daa0be
   pull_request:
     branches:
       - production/phase-a2-dual-guard
+      - audit/phase-a2-1-panic-matrix-daa0be
 
 permissions:
   contents: read

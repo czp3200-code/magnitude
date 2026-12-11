@@ -366,22 +366,39 @@ impl WholeStepIssuance {
     }
 }
 
-struct BackendIssuedGuard<'a> {
+/// A resource whose ownership must be moved into the backend quarantine when
+/// submission may have reached the device without a completion fence.
+trait QuarantineExec {
+    fn quarantine(self);
+}
+
+impl QuarantineExec for Arc<GraphExecOwner> {
+    fn quarantine(self) {
+        quarantine_execs(vec![self]);
+    }
+}
+
+/// The production ownership seam for a whole-step backend-issued launch.
+///
+/// This generic bundle is deliberately the implementation of Drop, not a
+/// test-only mirror: the CUDA guard below and CPU-only Sentinel tests both use
+/// this exact state-dependent ownership transition.
+struct BackendIssuedResources<'a, E: QuarantineExec, H, End, Done> {
     issuance: &'a WholeStepIssuance,
-    exec: Option<Arc<GraphExecOwner>>,
-    host_gated: Option<HostGatedFlightGuard>,
-    end: Option<Event>,
-    done_event: Option<PooledEvent>,
+    exec: Option<E>,
+    host_gated: Option<H>,
+    end: Option<End>,
+    done_event: Option<Done>,
     armed: bool,
 }
 
-impl<'a> BackendIssuedGuard<'a> {
+impl<'a, E: QuarantineExec, H, End, Done> BackendIssuedResources<'a, E, H, End, Done> {
     fn new(
         issuance: &'a WholeStepIssuance,
-        exec: Arc<GraphExecOwner>,
-        host_gated: Option<HostGatedFlightGuard>,
-        end: Event,
-        done_event: Option<PooledEvent>,
+        exec: E,
+        host_gated: Option<H>,
+        end: End,
+        done_event: Option<Done>,
     ) -> Self {
         Self { issuance, exec: Some(exec), host_gated, end: Some(end), done_event, armed: true }
     }
@@ -392,7 +409,9 @@ impl<'a> BackendIssuedGuard<'a> {
     }
 }
 
-impl Drop for BackendIssuedGuard<'_> {
+impl<E: QuarantineExec, H, End, Done> Drop
+    for BackendIssuedResources<'_, E, H, End, Done>
+{
     fn drop(&mut self) {
         if !self.armed {
             return;
@@ -406,7 +425,7 @@ impl Drop for BackendIssuedGuard<'_> {
             | WholeStepIssuancePhase::FencedInFlight => {}
         }
         if let Some(exec) = self.exec.take() {
-            quarantine_execs(vec![exec]);
+            exec.quarantine();
         }
         if let Some(guard) = self.host_gated.take() {
             std::mem::forget(guard);
@@ -419,6 +438,14 @@ impl Drop for BackendIssuedGuard<'_> {
         }
     }
 }
+
+type BackendIssuedGuard<'a> = BackendIssuedResources<
+    'a,
+    Arc<GraphExecOwner>,
+    HostGatedFlightGuard,
+    Event,
+    PooledEvent,
+>;
 
 /// A non-empty launch checked against its function and in driver form.
 #[derive(Clone, PartialEq, Eq)]
@@ -4360,6 +4387,347 @@ extern "C" __global__ void touch(unsigned int* out, Words words, unsigned int* s
 mod whole_step_issuance_tests {
     use super::*;
 
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    use std::sync::Barrier;
+
+    struct P2Sentinel {
+        slot: usize,
+        drops: Arc<[AtomicUsize; 4]>,
+        quarantines: Arc<AtomicUsize>,
+    }
+
+    impl P2Sentinel {
+        fn new(
+            slot: usize,
+            drops: &Arc<[AtomicUsize; 4]>,
+            quarantines: &Arc<AtomicUsize>,
+        ) -> Self {
+            Self {
+                slot,
+                drops: Arc::clone(drops),
+                quarantines: Arc::clone(quarantines),
+            }
+        }
+    }
+
+    impl Drop for P2Sentinel {
+        fn drop(&mut self) {
+            self.drops[self.slot].fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    impl QuarantineExec for P2Sentinel {
+        fn quarantine(self) {
+            self.quarantines.fetch_add(1, Ordering::SeqCst);
+            drop(self);
+        }
+    }
+
+    fn assert_prepared_unwind_drops_owned_resources(host_gated: bool) {
+        let issuance = Arc::new(WholeStepIssuance::default());
+        let drops = Arc::new(std::array::from_fn::<_, 4, _>(|_| AtomicUsize::new(0)));
+        let quarantines = Arc::new(AtomicUsize::new(0));
+        let launch_calls = Arc::new(AtomicUsize::new(0));
+        let synchronize_attempts = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(2));
+
+        let worker_issuance = Arc::clone(&issuance);
+        let worker_drops = Arc::clone(&drops);
+        let worker_quarantines = Arc::clone(&quarantines);
+        let worker_launch_calls = Arc::clone(&launch_calls);
+        let worker_synchronize_attempts = Arc::clone(&synchronize_attempts);
+        let inject_panic = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let worker_inject_panic = Arc::clone(&inject_panic);
+
+        let worker = std::thread::spawn(move || {
+            let panic_result = catch_unwind(AssertUnwindSafe(|| {
+                let host = host_gated.then(|| {
+                    P2Sentinel::new(1, &worker_drops, &worker_quarantines)
+                });
+                let done = host_gated.then(|| {
+                    P2Sentinel::new(3, &worker_drops, &worker_quarantines)
+                });
+                let _guard = BackendIssuedResources::new(
+                    &worker_issuance,
+                    P2Sentinel::new(0, &worker_drops, &worker_quarantines),
+                    host,
+                    P2Sentinel::new(2, &worker_drops, &worker_quarantines),
+                    done,
+                );
+                // The second participant releases this barrier only after the
+                // guard owns every resource. The panic is therefore injected
+                // deterministically before mark_submitting_unknown().
+                worker_barrier.wait();
+                if worker_inject_panic.load(Ordering::SeqCst) {
+                    panic!("P2 deterministic panic before submission-state transition");
+                }
+                if worker_issuance.mark_submitting_unknown() {
+                    worker_launch_calls.fetch_add(1, Ordering::SeqCst);
+                    worker_synchronize_attempts.fetch_add(1, Ordering::SeqCst);
+                }
+            }));
+            assert!(panic_result.is_err());
+        });
+
+        barrier.wait();
+        worker.join().expect("P2 panic worker must be caught, not escape");
+
+        assert_eq!(issuance.phase(), WholeStepIssuancePhase::Prepared);
+        assert_eq!(drops[0].load(Ordering::SeqCst), 1, "exec sentinel must drop once");
+        assert_eq!(drops[1].load(Ordering::SeqCst), (if host_gated { 1 } else { 0 }), "host-gated sentinel disposition");
+        assert_eq!(drops[2].load(Ordering::SeqCst), 1, "end-event sentinel must drop once");
+        assert_eq!(drops[3].load(Ordering::SeqCst), (if host_gated { 1 } else { 0 }), "done-event sentinel disposition");
+        assert_eq!(quarantines.load(Ordering::SeqCst), 0, "Prepared must not quarantine");
+        assert_eq!(launch_calls.load(Ordering::SeqCst), 0, "panic boundary must precede graph launch");
+        assert_eq!(synchronize_attempts.load(Ordering::SeqCst), 0, "Prepared cleanup must not synchronize");
+    }
+
+    #[test]
+    fn p2_prepared_unwind_drops_non_host_gated_resources_once() {
+        assert_prepared_unwind_drops_owned_resources(false);
+    }
+
+    #[test]
+    fn p2_prepared_unwind_drops_host_gated_resources_once() {
+        assert_prepared_unwind_drops_owned_resources(true);
+    }
+
+    // Failure-path owner for the real waiter test. If an assertion or timeout
+    // unwinds the coordinator, Drop releases the worker rendezvous, boundedly
+    // joins the worker, retires only the intentionally forgotten test permit
+    // after worker completion, and boundedly joins the waiter. A timed-out
+    // thread is detached rather than blocking teardown forever. Production
+    // resource Drop behavior is not changed.
+    struct P3TestTeardown {
+        stack: Arc<driver::StackGrowth>,
+        continue_tx: Option<std::sync::mpsc::Sender<()>>,
+        worker: Option<std::thread::JoinHandle<()>>,
+        worker_done_rx: std::sync::mpsc::Receiver<()>,
+        waiter: Option<(std::thread::JoinHandle<()>, std::sync::mpsc::Receiver<()>)>,
+    }
+
+    impl P3TestTeardown {
+        fn new(
+            stack: Arc<driver::StackGrowth>,
+            continue_tx: std::sync::mpsc::Sender<()>,
+            worker: std::thread::JoinHandle<()>,
+            worker_done_rx: std::sync::mpsc::Receiver<()>,
+        ) -> Self {
+            Self {
+                stack,
+                continue_tx: Some(continue_tx),
+                worker: Some(worker),
+                worker_done_rx,
+                waiter: None,
+            }
+        }
+        fn set_waiter(&mut self, waiter: std::thread::JoinHandle<()>, acquired_rx: std::sync::mpsc::Receiver<()>) {
+            self.waiter = Some((waiter, acquired_rx));
+        }
+        fn release_worker(&mut self) {
+            if let Some(tx) = self.continue_tx.take() { let _ = tx.send(()); }
+        }
+        fn join_worker(&mut self) -> bool {
+            let Some(worker) = self.worker.take() else { return true; };
+            // A broken worker rendezvous must not hang the test process forever.
+            // Join only after an explicit completion signal; dropping the handle
+            // detaches a worker that failed to terminate within the bounded wait.
+            if self.worker_done_rx.recv_timeout(std::time::Duration::from_secs(2)).is_ok() {
+                worker.join().is_ok()
+            } else {
+                drop(worker);
+                false
+            }
+        }
+        fn waiter_remains_blocked(&self) -> bool {
+            let Some((_, rx)) = &self.waiter else { return true; };
+            matches!(rx.recv_timeout(std::time::Duration::from_millis(100)), Err(std::sync::mpsc::RecvTimeoutError::Timeout))
+        }
+        fn cleanup(&mut self) -> bool {
+            self.release_worker();
+            let worker_ok = self.join_worker();
+            // Only after the worker has unwound may the test retire its retained
+            // permit. This is test teardown, not a production permit release.
+            let permit_ok = if worker_ok && self.stack.active_host_gated_for_test() > 0 {
+                std::panic::catch_unwind(AssertUnwindSafe(|| self.stack.release_one_forgotten_flight_for_test())).is_ok()
+            } else {
+                worker_ok
+            };
+            let waiter_ok = if let Some((waiter, rx)) = self.waiter.take() {
+                // Never join a waiter unless its completion signal arrived. If
+                // permit retirement failed, detach instead of blocking teardown.
+                if rx.recv_timeout(std::time::Duration::from_secs(2)).is_ok() {
+                    waiter.join().is_ok()
+                } else {
+                    drop(waiter);
+                    false
+                }
+            } else { true };
+            worker_ok && permit_ok && waiter_ok
+        }
+    }
+
+    impl Drop for P3TestTeardown {
+        fn drop(&mut self) {
+            // Never panic from Drop while another assertion is unwinding.
+            let _ = self.cleanup();
+        }
+    }
+
+    fn assert_submitting_unknown_unwind_quarantines_resources(
+        host_gated: bool,
+        pending_waiter: bool,
+    ) {
+        let issuance = Arc::new(WholeStepIssuance::default());
+        let drops = Arc::new(std::array::from_fn::<_, 4, _>(|_| AtomicUsize::new(0)));
+        let quarantines = Arc::new(AtomicUsize::new(0));
+        let launch_calls = Arc::new(AtomicUsize::new(0));
+        let synchronize_attempts = Arc::new(AtomicUsize::new(0));
+        let stack = Arc::new(driver::StackGrowth::default());
+        let (worker_ready_tx, worker_ready_rx) = std::sync::mpsc::channel();
+        let (worker_continue_tx, worker_continue_rx) = std::sync::mpsc::channel();
+
+        let worker_issuance = Arc::clone(&issuance);
+        let worker_drops = Arc::clone(&drops);
+        let worker_quarantines = Arc::clone(&quarantines);
+        let worker_stack = Arc::clone(&stack);
+        let worker_launch_calls = Arc::clone(&launch_calls);
+        let worker_synchronize_attempts = Arc::clone(&synchronize_attempts);
+        let inject_panic = Arc::new(AtomicBool::new(true));
+        let worker_inject_panic = Arc::clone(&inject_panic);
+        let (worker_done_tx, worker_done_rx) = std::sync::mpsc::channel();
+
+        let worker = std::thread::spawn(move || {
+            let panic_result = catch_unwind(AssertUnwindSafe(|| {
+                // This is the production HostGatedFlightGuard backed by the
+                // production StackGrowth::MemoryGate, not a test sentinel.
+                let host = if host_gated {
+                    Some(driver::StackGrowth::begin_host_gated_flight_for_test(
+                        &worker_stack,
+                    ))
+                } else {
+                    None
+                };
+                let done = host_gated.then(|| {
+                    P2Sentinel::new(3, &worker_drops, &worker_quarantines)
+                });
+                let _guard = BackendIssuedResources::new(
+                    &worker_issuance,
+                    P2Sentinel::new(0, &worker_drops, &worker_quarantines),
+                    host,
+                    P2Sentinel::new(2, &worker_drops, &worker_quarantines),
+                    done,
+                );
+                worker_ready_tx.send(()).expect("test coordinator remains alive");
+                worker_continue_rx.recv().expect("test teardown releases worker rendezvous");
+                assert!(worker_issuance.mark_submitting_unknown());
+                // Inject immediately after the conservative transition and
+                // before any graph launch call can occur.
+                if worker_inject_panic.load(Ordering::SeqCst) {
+                    panic!("P3 deterministic panic after SubmittingUnknown transition");
+                }
+                worker_launch_calls.fetch_add(1, Ordering::SeqCst);
+                worker_synchronize_attempts.fetch_add(1, Ordering::SeqCst);
+            }));
+            assert!(panic_result.is_err());
+            let _ = worker_done_tx.send(());
+        });
+
+        let mut teardown = P3TestTeardown::new(
+            Arc::clone(&stack),
+            worker_continue_tx,
+            worker,
+            worker_done_rx,
+        );
+        worker_ready_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("worker must own BackendIssuedResources before waiter starts");
+
+        // Start a genuine waiter only after the host-gated flight permit is
+        // held. The waiter signals entry before calling the production
+        // changing_memory path; the state counter is the deterministic barrier
+        // proving it has actually reached MemoryGate::wait().
+        let waiter_started = if host_gated && pending_waiter {
+            let waiter_stack = Arc::clone(&stack);
+            let (started_tx, started_rx) = std::sync::mpsc::channel();
+            let (acquired_tx, acquired_rx) = std::sync::mpsc::channel();
+            let waiter_thread = std::thread::spawn(move || {
+                started_tx.send(()).expect("test coordinator remains alive");
+                let _changing = waiter_stack.changing_memory_for_test();
+                acquired_tx.send(()).expect("test coordinator remains alive");
+            });
+            teardown.set_waiter(waiter_thread, acquired_rx);
+            started_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("waiter thread must start");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while stack.changing_memory_waiters_for_test() == 0 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "changing_memory waiter never entered the production MemoryGate"
+                );
+                std::thread::yield_now();
+            }
+            true
+        } else {
+            false
+        };
+
+        teardown.release_worker();
+        assert!(teardown.join_worker(), "P3 panic worker must be caught and joined");
+
+        assert_eq!(
+            issuance.phase(),
+            WholeStepIssuancePhase::SubmittingUnknown,
+            "the injected unwind must occur after the conservative transition"
+        );
+        assert_eq!(drops[0].load(Ordering::SeqCst), 1,
+            "the executable sentinel must be terminalized by quarantine exactly once");
+        assert_eq!(drops[1].load(Ordering::SeqCst), 0,
+            "the host-gated permit must not be ordinarily dropped");
+        assert_eq!(drops[2].load(Ordering::SeqCst), 0,
+            "the end-event sentinel must be retained, not ordinarily dropped");
+        assert_eq!(drops[3].load(Ordering::SeqCst), 0,
+            "the done-event sentinel must be retained, not ordinarily dropped");
+        assert_eq!(quarantines.load(Ordering::SeqCst), 1,
+            "the executable must enter quarantine exactly once");
+        assert_eq!(launch_calls.load(Ordering::SeqCst), 0, "injection precedes graph launch");
+        assert_eq!(synchronize_attempts.load(Ordering::SeqCst), 0,
+            "quarantine must not attempt a blocking stream synchronization");
+
+        if host_gated {
+            assert_eq!(stack.active_host_gated_for_test(), 1,
+                "unwind must retain the real MemoryGate flight permit");
+        }
+
+        if waiter_started {
+            assert!(teardown.waiter_remains_blocked(),
+                "a real changing_memory waiter must remain blocked after SubmittingUnknown unwind");
+        }
+
+        assert!(teardown.cleanup(),
+            "test-only teardown must release its retained permit and join all waiter threads");
+        if host_gated {
+            assert_eq!(stack.active_host_gated_for_test(), 0);
+        }
+    }
+
+    #[test]
+    fn p3_submitting_unknown_unwind_quarantines_non_host_gated_resources() {
+        assert_submitting_unknown_unwind_quarantines_resources(false, false);
+    }
+
+    #[test]
+    fn p3_submitting_unknown_unwind_quarantines_host_gated_resources_without_waiter() {
+        assert_submitting_unknown_unwind_quarantines_resources(true, false);
+    }
+
+    #[test]
+    fn p3_submitting_unknown_unwind_quarantines_host_gated_resources_with_pending_waiter() {
+        assert_submitting_unknown_unwind_quarantines_resources(true, true);
+    }
+
     #[test]
     fn issuance_requires_ordered_backend_and_caller_handoff() {
         let state = WholeStepIssuance::default();
@@ -4385,6 +4753,16 @@ mod whole_step_issuance_tests {
         assert!(entering_driver.mark_submitting_unknown());
         assert!(entering_driver.mark_not_submitted());
         assert_eq!(entering_driver.phase(), WholeStepIssuancePhase::NotSubmitted);
+    }
+
+    #[test]
+    fn raw_prepared_phase_zero_decodes_and_can_be_marked_not_submitted() {
+        let state = WholeStepIssuance::default();
+        assert_eq!(state.phase.load(Ordering::Acquire), 0);
+        assert_eq!(state.phase(), WholeStepIssuancePhase::Prepared);
+        assert!(state.mark_not_submitted());
+        assert_eq!(state.phase(), WholeStepIssuancePhase::NotSubmitted);
+        assert!(!state.mark_not_submitted());
     }
 
     #[test]

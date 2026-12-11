@@ -1089,6 +1089,53 @@ impl StackGrowth {
         self.bytes.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    // CPU-only integration-test access to the real MemoryGate paths. These
+    // helpers are excluded from production builds.
+    #[cfg(test)]
+    pub(crate) fn begin_host_gated_flight_for_test(
+        self: &Arc<Self>,
+    ) -> HostGatedFlightGuard {
+        Self::begin_host_gated_flight(self)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn changing_memory_for_test(&self) -> ChangingMemoryGuard<'_> {
+        self.changing_memory()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn changing_memory_waiters_for_test(&self) -> u32 {
+        self.memory_gate
+            .state
+            .lock()
+            .expect("a device's driver memory gate lock is never poisoned")
+            .changing_memory_waiting
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_host_gated_for_test(&self) -> u32 {
+        self.memory_gate.active_host_gated.load(AtomicOrdering::Acquire)
+    }
+
+    // A SubmittingUnknown unwind intentionally forgets its host-gated permit.
+    // The test first proves that a real changing_memory waiter remains blocked,
+    // then uses this test-only teardown to release that deliberately leaked
+    // permit so the waiter can be joined without leaving a blocked test thread.
+    #[cfg(test)]
+    pub(crate) fn release_one_forgotten_flight_for_test(&self) {
+        let gate = &self.memory_gate;
+        let mut state = gate
+            .state
+            .lock()
+            .expect("a device's driver memory gate lock is never poisoned");
+        assert!(state.unreleased_owners.pop().is_some());
+        assert!(state.active_host_gated > 0);
+        state.active_host_gated -= 1;
+        gate.active_host_gated
+            .store(state.active_host_gated, AtomicOrdering::Release);
+        gate.changed.notify_all();
+    }
+
     fn changing_memory(&self) -> ChangingMemoryGuard<'_> {
         let gate = &self.memory_gate;
         let mut state = gate

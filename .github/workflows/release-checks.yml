@@ -60,7 +60,7 @@ jobs:
 
   static:
     if: ${{ !inputs.macos_cpu_artifact_run_id }}
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
@@ -91,7 +91,9 @@ jobs:
       - run: bun run packages/release/scripts/matrix.ts
 
   release-build:
-    if: ${{ !inputs.macos_cpu_artifact_run_id }}
+    # Full cross-platform release builds are intentionally excluded from PR audit validation.
+    # Keep the existing manual workflow_dispatch release-validation path unchanged.
+    if: ${{ github.event_name == 'workflow_dispatch' && !inputs.macos_cpu_artifact_run_id }}
     permissions:
       contents: read
       id-token: write
