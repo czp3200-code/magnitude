@@ -4439,7 +4439,6 @@ mod whole_step_issuance_tests {
         let worker_synchronize_attempts = Arc::clone(&synchronize_attempts);
         let inject_panic = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let worker_inject_panic = Arc::clone(&inject_panic);
-        let (worker_done_tx, worker_done_rx) = std::sync::mpsc::channel();
 
         let worker = std::thread::spawn(move || {
             let panic_result = catch_unwind(AssertUnwindSafe(|| {
@@ -4595,6 +4594,7 @@ mod whole_step_issuance_tests {
         let worker_synchronize_attempts = Arc::clone(&synchronize_attempts);
         let inject_panic = Arc::new(AtomicBool::new(true));
         let worker_inject_panic = Arc::clone(&inject_panic);
+        let (worker_done_tx, worker_done_rx) = std::sync::mpsc::channel();
 
         let worker = std::thread::spawn(move || {
             let panic_result = catch_unwind(AssertUnwindSafe(|| {
