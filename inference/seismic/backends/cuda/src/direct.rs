@@ -4439,6 +4439,7 @@ mod whole_step_issuance_tests {
         let worker_synchronize_attempts = Arc::clone(&synchronize_attempts);
         let inject_panic = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let worker_inject_panic = Arc::clone(&inject_panic);
+        let (worker_done_tx, worker_done_rx) = std::sync::mpsc::channel();
 
         let worker = std::thread::spawn(move || {
             let panic_result = catch_unwind(AssertUnwindSafe(|| {
@@ -4501,12 +4502,24 @@ mod whole_step_issuance_tests {
         stack: Arc<driver::StackGrowth>,
         continue_tx: Option<std::sync::mpsc::Sender<()>>,
         worker: Option<std::thread::JoinHandle<()>>,
+        worker_done_rx: std::sync::mpsc::Receiver<()>,
         waiter: Option<(std::thread::JoinHandle<()>, std::sync::mpsc::Receiver<()>)>,
     }
 
     impl P3TestTeardown {
-        fn new(stack: Arc<driver::StackGrowth>, continue_tx: std::sync::mpsc::Sender<()>, worker: std::thread::JoinHandle<()>) -> Self {
-            Self { stack, continue_tx: Some(continue_tx), worker: Some(worker), waiter: None }
+        fn new(
+            stack: Arc<driver::StackGrowth>,
+            continue_tx: std::sync::mpsc::Sender<()>,
+            worker: std::thread::JoinHandle<()>,
+            worker_done_rx: std::sync::mpsc::Receiver<()>,
+        ) -> Self {
+            Self {
+                stack,
+                continue_tx: Some(continue_tx),
+                worker: Some(worker),
+                worker_done_rx,
+                waiter: None,
+            }
         }
         fn set_waiter(&mut self, waiter: std::thread::JoinHandle<()>, acquired_rx: std::sync::mpsc::Receiver<()>) {
             self.waiter = Some((waiter, acquired_rx));
@@ -4515,7 +4528,16 @@ mod whole_step_issuance_tests {
             if let Some(tx) = self.continue_tx.take() { let _ = tx.send(()); }
         }
         fn join_worker(&mut self) -> bool {
-            self.worker.take().map_or(true, |worker| worker.join().is_ok())
+            let Some(worker) = self.worker.take() else { return true; };
+            // A broken worker rendezvous must not hang the test process forever.
+            // Join only after an explicit completion signal; dropping the handle
+            // detaches a worker that failed to terminate within the bounded wait.
+            if self.worker_done_rx.recv_timeout(std::time::Duration::from_secs(2)).is_ok() {
+                worker.join().is_ok()
+            } else {
+                drop(worker);
+                false
+            }
         }
         fn waiter_remains_blocked(&self) -> bool {
             let Some((_, rx)) = &self.waiter else { return true; };
@@ -4526,13 +4548,20 @@ mod whole_step_issuance_tests {
             let worker_ok = self.join_worker();
             // Only after the worker has unwound may the test retire its retained
             // permit. This is test teardown, not a production permit release.
-            let permit_ok = if self.stack.active_host_gated_for_test() > 0 {
+            let permit_ok = if worker_ok && self.stack.active_host_gated_for_test() > 0 {
                 std::panic::catch_unwind(AssertUnwindSafe(|| self.stack.release_one_forgotten_flight_for_test())).is_ok()
-            } else { true };
+            } else {
+                worker_ok
+            };
             let waiter_ok = if let Some((waiter, rx)) = self.waiter.take() {
-                let woke = rx.recv_timeout(std::time::Duration::from_secs(2)).is_ok();
-                let joined = waiter.join().is_ok();
-                woke && joined
+                // Never join a waiter unless its completion signal arrived. If
+                // permit retirement failed, detach instead of blocking teardown.
+                if rx.recv_timeout(std::time::Duration::from_secs(2)).is_ok() {
+                    waiter.join().is_ok()
+                } else {
+                    drop(waiter);
+                    false
+                }
             } else { true };
             worker_ok && permit_ok && waiter_ok
         }
@@ -4600,9 +4629,15 @@ mod whole_step_issuance_tests {
                 worker_synchronize_attempts.fetch_add(1, Ordering::SeqCst);
             }));
             assert!(panic_result.is_err());
+            let _ = worker_done_tx.send(());
         });
 
-        let mut teardown = P3TestTeardown::new(Arc::clone(&stack), worker_continue_tx, worker);
+        let mut teardown = P3TestTeardown::new(
+            Arc::clone(&stack),
+            worker_continue_tx,
+            worker,
+            worker_done_rx,
+        );
         worker_ready_rx
             .recv_timeout(std::time::Duration::from_secs(2))
             .expect("worker must own BackendIssuedResources before waiter starts");
