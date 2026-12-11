@@ -4531,7 +4531,8 @@ mod whole_step_issuance_tests {
             } else { true };
             let waiter_ok = if let Some((waiter, rx)) = self.waiter.take() {
                 let woke = rx.recv_timeout(std::time::Duration::from_secs(2)).is_ok();
-                woke && waiter.join().is_ok()
+                let joined = waiter.join().is_ok();
+                woke && joined
             } else { true };
             worker_ok && permit_ok && waiter_ok
         }
@@ -4561,7 +4562,6 @@ mod whole_step_issuance_tests {
         let worker_drops = Arc::clone(&drops);
         let worker_quarantines = Arc::clone(&quarantines);
         let worker_stack = Arc::clone(&stack);
-        let worker_barrier = Arc::clone(&barrier);
         let worker_launch_calls = Arc::clone(&launch_calls);
         let worker_synchronize_attempts = Arc::clone(&synchronize_attempts);
         let inject_panic = Arc::new(AtomicBool::new(true));
@@ -4620,6 +4620,7 @@ mod whole_step_issuance_tests {
                 let _changing = waiter_stack.changing_memory_for_test();
                 acquired_tx.send(()).expect("test coordinator remains alive");
             });
+            teardown.set_waiter(waiter_thread, acquired_rx);
             started_rx
                 .recv_timeout(std::time::Duration::from_secs(2))
                 .expect("waiter thread must start");
@@ -4631,7 +4632,6 @@ mod whole_step_issuance_tests {
                 );
                 std::thread::yield_now();
             }
-            teardown.set_waiter(waiter_thread, acquired_rx);
             true
         } else {
             false
