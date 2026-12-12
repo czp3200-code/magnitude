@@ -55,3 +55,13 @@ and keep working while it runs.
   runs or busy hosts.
 - **React to failures and overruns.** Read a failure fully before running anything again. If a run
   exceeds its estimate, re-evaluate whether it is the right check rather than blindly waiting it out.
+
+## Mandatory project direction
+
+Before every new task, planning session, code change, review, or optimization, read
+`MAGNITUDE_PROJECT_GOALS.md` at the repository root. Treat it as the current long-term
+product direction. Keep it consistent with this file's engineering principles and the
+more specific rules in `inference/AGENTS.md`. If a task conflicts with these rules,
+stop and resolve the conflict before changing code. Update the goals document when
+the project's agreed long-term direction materially changes; do not silently weaken
+its quality gates.
