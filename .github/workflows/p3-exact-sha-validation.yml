@@ -1,0 +1,225 @@
+name: P3 exact SHA validation
+
+run-name: P3 exact SHA validation (${{ inputs.target_sha }})
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_sha:
+        description: Full 40-character commit SHA to validate
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  checks: write
+
+jobs:
+  validate:
+    name: Validate exact target SHA
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET_SHA_INPUT: ${{ inputs.target_sha }}
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: "1"
+
+    steps:
+      - name: Prepare evidence and validate dispatch context
+        id: prepare
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+
+          if [[ "$GITHUB_REF" != "refs/heads/main" ]]; then
+            echo "This workflow must be dispatched from main; got $GITHUB_REF." | tee artifacts/dispatch-error.txt
+            exit 1
+          fi
+
+          if [[ ! "$TARGET_SHA_INPUT" =~ ^[0-9a-fA-F]{40}$ ]]; then
+            echo "target_sha must be exactly 40 hexadecimal characters." | tee artifacts/dispatch-error.txt
+            exit 1
+          fi
+
+          target_sha="${TARGET_SHA_INPUT,,}"
+          echo "target_sha=$target_sha" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "Target SHA: $target_sha"
+            echo "Workflow ref: $GITHUB_REF"
+            echo "Workflow SHA: $GITHUB_SHA"
+            echo "Workflow run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            echo "Run attempt: $GITHUB_RUN_ATTEMPT"
+            echo "Requested at (UTC): $(date --utc --iso-8601=seconds)"
+            echo "Runner image: ubuntu-22.04"
+          } | tee artifacts/dispatch-metadata.txt
+
+      - name: Verify target commit and create target-SHA Check Run
+        id: create_check_run
+        env:
+          TARGET_SHA: ${{ steps.prepare.outputs.target_sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          resolved_sha="$(gh api "repos/$GITHUB_REPOSITORY/commits/$TARGET_SHA" --jq '.sha')"
+          if [[ "$resolved_sha" != "$TARGET_SHA" ]]; then
+            echo "GitHub resolved a different commit SHA: $resolved_sha" >&2
+            exit 1
+          fi
+
+          details_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          payload="$(jq -n \
+            --arg name "P3 exact SHA validation" \
+            --arg head_sha "$TARGET_SHA" \
+            --arg details_url "$details_url" \
+            --arg external_id "$GITHUB_RUN_ID:$GITHUB_RUN_ATTEMPT:$TARGET_SHA" \
+            --arg summary "Validation is running from workflow ref $GITHUB_SHA. The checkout and every Rust command will be checked against target SHA $TARGET_SHA. Workflow run: $details_url" \
+            '{name:$name, head_sha:$head_sha, status:"in_progress", details_url:$details_url, external_id:$external_id, output:{title:"P3 exact SHA validation in progress", summary:$summary}}')"
+
+          check_run_id="$(printf '%s' "$payload" | gh api --method POST "repos/$GITHUB_REPOSITORY/check-runs" --input - --jq '.id')"
+          if [[ ! "$check_run_id" =~ ^[0-9]+$ ]]; then
+            echo "GitHub did not return a valid Check Run ID." >&2
+            exit 1
+          fi
+
+          echo "check_run_id=$check_run_id" >> "$GITHUB_OUTPUT"
+          printf 'Created Check Run %s for target SHA %s\n' "$check_run_id" "$TARGET_SHA" | tee artifacts/check-run.txt
+
+      - name: Checkout exact target commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ steps.prepare.outputs.target_sha }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Assert checkout SHA and record source identity
+        id: sha_assert
+        env:
+          TARGET_SHA: ${{ steps.prepare.outputs.target_sha }}
+        run: |
+          set -euo pipefail
+          actual_sha="$(git rev-parse HEAD)"
+          printf 'Requested SHA: %s\nActual HEAD: %s\n' "$TARGET_SHA" "$actual_sha" | tee artifacts/checkout-sha.txt
+          test "$actual_sha" = "$TARGET_SHA"
+          git cat-file -e "${TARGET_SHA}^{commit}"
+          git show -s --format=fuller "$TARGET_SHA" > artifacts/target-commit.txt
+          if [[ -n "$(git status --porcelain)" ]]; then
+            echo "Checkout worktree is unexpectedly dirty." | tee artifacts/checkout-error.txt
+            git status --short | tee -a artifacts/checkout-error.txt
+            exit 1
+          fi
+          echo "Exact SHA assertion passed; checkout worktree is clean." | tee -a artifacts/checkout-sha.txt
+
+      - name: Install repository-pinned Rust toolchain
+        id: install_rust
+        if: ${{ always() && steps.sha_assert.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.91.1 --profile minimal --component clippy --component rustfmt 2>&1 | tee artifacts/rustup-install.log
+          rustup show active-toolchain 2>&1 | tee artifacts/rust-active-toolchain.txt
+          rustc --version 2>&1 | tee artifacts/rustc-version.txt
+          cargo --version 2>&1 | tee artifacts/cargo-version.txt
+
+      - name: Cargo check selected production crates
+        id: cargo_check
+        if: ${{ always() && steps.sha_assert.outcome == 'success' && steps.install_rust.outcome == 'success' }}
+        run: |
+          set -o pipefail
+          cargo check --manifest-path inference/Cargo.toml -p seismic-cuda -p seismic-runtime --locked 2>&1 | tee artifacts/cargo-check.log
+
+      - name: Clippy selected production crates
+        id: cargo_clippy
+        if: ${{ always() && steps.sha_assert.outcome == 'success' && steps.install_rust.outcome == 'success' }}
+        run: |
+          set -o pipefail
+          cargo clippy --manifest-path inference/Cargo.toml -p seismic-cuda -p seismic-runtime --all-targets --locked 2>&1 | tee artifacts/cargo-clippy.log
+
+      - name: Cargo test selected production crates
+        id: cargo_test
+        if: ${{ always() && steps.sha_assert.outcome == 'success' && steps.install_rust.outcome == 'success' }}
+        run: |
+          set -o pipefail
+          cargo test --manifest-path inference/Cargo.toml -p seismic-cuda -p seismic-runtime --locked --no-fail-fast 2>&1 | tee artifacts/cargo-test.log
+
+      - name: Write validation summary
+        id: summary
+        if: ${{ always() }}
+        env:
+          TARGET_SHA: ${{ steps.prepare.outputs.target_sha }}
+          PREPARE_OUTCOME: ${{ steps.prepare.outcome }}
+          CHECK_RUN_OUTCOME: ${{ steps.create_check_run.outcome }}
+          CHECKOUT_OUTCOME: ${{ steps.sha_assert.outcome }}
+          RUST_INSTALL_OUTCOME: ${{ steps.install_rust.outcome }}
+          CARGO_CHECK_OUTCOME: ${{ steps.cargo_check.outcome }}
+          CLIPPY_OUTCOME: ${{ steps.cargo_clippy.outcome }}
+          CARGO_TEST_OUTCOME: ${{ steps.cargo_test.outcome }}
+        run: |
+          mkdir -p artifacts
+          {
+            echo "# P3 exact SHA validation"
+            echo
+            echo "- Target SHA: ${TARGET_SHA:-not accepted}"
+            echo "- Workflow SHA: $GITHUB_SHA"
+            echo "- Workflow ref: $GITHUB_REF"
+            echo "- Workflow run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            echo "- Prepare/input validation: $PREPARE_OUTCOME"
+            echo "- Target Check Run creation: $CHECK_RUN_OUTCOME"
+            echo "- Exact checkout/SHA assertion: $CHECKOUT_OUTCOME"
+            echo "- Rust 1.91.1 installation: $RUST_INSTALL_OUTCOME"
+            echo "- cargo check (seismic-cuda, seismic-runtime): $CARGO_CHECK_OUTCOME"
+            echo "- cargo clippy (selected crates, all targets): $CLIPPY_OUTCOME"
+            echo "- cargo test (seismic-cuda, seismic-runtime): $CARGO_TEST_OUTCOME"
+            echo
+            echo "The GitHub Check Run is created against the target SHA, not the workflow SHA."
+            echo "A skipped command is not a pass. Any failed or skipped required command blocks success."
+          } | tee artifacts/validation-summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload complete validation evidence
+        id: upload_evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: p3-exact-sha-${{ steps.prepare.outputs.target_sha || 'invalid-input' }}-${{ github.run_id }}
+          path: artifacts/
+          if-no-files-found: warn
+          retention-days: 90
+          compression-level: 6
+
+      - name: Complete target-SHA Check Run
+        if: ${{ always() && steps.create_check_run.outputs.check_run_id != '' }}
+        env:
+          TARGET_SHA: ${{ steps.prepare.outputs.target_sha }}
+          CHECK_RUN_ID: ${{ steps.create_check_run.outputs.check_run_id }}
+          JOB_STATUS: ${{ job.status }}
+          ARTIFACT_URL: ${{ steps.upload_evidence.outputs.artifact-url }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          case "$JOB_STATUS" in
+            success) conclusion="success" ;;
+            cancelled) conclusion="cancelled" ;;
+            *) conclusion="failure" ;;
+          esac
+
+          summary="$(cat artifacts/validation-summary.md 2>/dev/null || printf 'Validation summary unavailable; workflow status: %s' "$JOB_STATUS")"
+          if [[ -n "$ARTIFACT_URL" ]]; then
+            summary="$summary
+
+          Evidence artifact: $ARTIFACT_URL"
+          fi
+
+          details_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          payload="$(jq -n \
+            --arg conclusion "$conclusion" \
+            --arg completed_at "$(date --utc --iso-8601=seconds)" \
+            --arg title "P3 exact SHA validation: $conclusion" \
+            --arg summary "$summary" \
+            --arg details_url "$details_url" \
+            '{status:"completed", conclusion:$conclusion, completed_at:$completed_at, details_url:$details_url, output:{title:$title, summary:$summary}}')"
+
+          printf '%s' "$payload" | gh api --method PATCH "repos/$GITHUB_REPOSITORY/check-runs/$CHECK_RUN_ID" --input -
